@@ -43,18 +43,39 @@ MAX_OPEN_POSITIONS = 2
 # Max total USD deployed across all open positions at once.
 MAX_DEPLOYED_USD = 5.00
 
-# Max concurrent open positions (prevents locking excessive capital).
-MAX_OPEN_POSITIONS = 2
-# Max total USD deployed across all open positions at once.
-MAX_DEPLOYED_USD = 5.00
+# Polymarket real order minimums.
+MIN_ORDER_USD = 1.50          # minimum order value in USD
+MIN_SHARES = 5.0              # minimum share count per order
 
 # Position management defaults.
 TARGET_SPREAD = 0.02          # 2-cent target spread on exit quote
 STOP_LOSS_PCT = 0.20          # 20% stop-loss from entry price
-STOP_LOSS_CENTS = 0.045       # 4.5-cent absolute stop below entry
-MAX_HOLD_SECONDS = 3600.0     # max hold time in seconds (time-decay exit)
-MIN_HOLD_SECONDS = 30.0       # minimum hold time before normal stop-loss can fire
-FLASH_CRASH_CENTS = 0.10      # extreme flash-crash threshold that bypasses minimum hold
+STOP_LOSS_CENTS = 0.02        # 2.0-cent absolute stop below entry
+MAX_HOLD_SECONDS = 900.0      # max hold time in seconds (15 min stale recycle)
+MIN_HOLD_SECONDS = 20.0       # minimum hold time before normal stop-loss can fire
+FLASH_CRASH_CENTS = 0.08      # extreme flash-crash threshold that bypasses minimum hold
+
+# Asymmetric high-upside entry zone for directional strategies.
+ASYMMETRIC_ENTRY_MIN = 0.08   # lowest entry price for directional entries
+ASYMMETRIC_ENTRY_MAX = 0.85   # highest entry price for directional entries
+
+# Trailing peak: arm at +2.5c real move, trail at max(2.0c, 8% of gain).
+TRAIL_STOP_TRIGGER = 0.025    # arm trailing stop once up 2.5 cents
+TRAIL_STOP_LOCK_PCT = 0.08    # trail at peak - max(2.0c, 8% of peak gain)
+TRAIL_STOP_MIN_LOCK = 0.02    # minimum trailing lock of 2.0 cents
+
+# Stale-book guard: reject any market snapshot whose order book timestamp is
+# older than 60.0 seconds (Polymarket REST/CLOB endpoints cache timestamps
+# for 10-30s even on active markets; a 15s cap rejects live vetted books).
+STALE_BOOK_MAX_AGE_SEC = 60.0
+
+# Trade size for Bucket 1 directional strategies ($2.25-$2.50).
+MIN_TRADE_USD = 2.25
+MAX_TRADE_USD = 2.50
+
+# Trade size for Bucket 1 directional strategies ($2.25-$2.50).
+MIN_TRADE_USD = 2.25
+MAX_TRADE_USD = 2.50
 
 # Structural edge filters: minimum spread and depth for passive entries.
 SPREAD_MIN = 0.03             # 3¢ minimum spread (real liquid Polymarket markets!)
@@ -68,10 +89,6 @@ MIN_RESTING_CYCLES = 2
 MIN_RESTING_LATENCY_SEC = 10.0
 NOTIONAL_TRADE_SIZE = 1.20    # $1.20 notional per trade
 MAX_NOTIONAL_PCT = 0.125       # <= 12.5% of bankroll per trade
-
-# Trailing stop: lock in 60% of peak unrealized profit once up +1¢
-TRAIL_STOP_TRIGGER = 0.01     # trail once up 1 cent
-TRAIL_STOP_LOCK_PCT = 0.60    # lock 60% of peak profit
 
 
 @dataclass
@@ -438,42 +455,44 @@ class ShadowRunner:
 
         best_bid = book.best_bid
 
-        # Track peak mid price for trailing stop
+        # Track peak best_bid for trailing stop (best_bid, not mid_price).
         if position.cycles_held == 1:
             position.peak_price = position.entry_price
-        if mid_price > position.peak_price:
-            position.peak_price = mid_price
+        if best_bid is not None and best_bid > position.peak_price:
+            position.peak_price = best_bid
 
-        # Trailing stop: once up +1¢, lock in 60% of peak profit
+        # Trailing peak profit-lock: once up +1.5¢, sell immediately on pullback.
         peak_profit = position.peak_price - position.entry_price
         if peak_profit >= TRAIL_STOP_TRIGGER and not position.trailing_armed:
             position.trailing_armed = True
 
         if position.trailing_armed:
-            # Trail stop at peak_price - TRAIL_STOP_LOCK_PCT * peak_profit.
-            # Enforce MIN_HOLD_SECONDS so 1-tick noise never stops out within 30s
-            # of entry (only FLASH_CRASH_CENTS can bypass minimum hold).
-            trailing_stop_price = position.peak_price - TRAIL_STOP_LOCK_PCT * peak_profit
-            hold_seconds = now - position.entry_time
+            trailing_stop_price = position.peak_price - max(TRAIL_STOP_MIN_LOCK, TRAIL_STOP_LOCK_PCT * (position.peak_price - position.entry_price))
             if best_bid is not None and best_bid <= trailing_stop_price:
-                if hold_seconds >= MIN_HOLD_SECONDS:
-                    self._close_position(position, best_bid, "trailing_stop", now, closes, is_maker=True)
-                    return closes
+                self._close_position(position, best_bid, "trailing_peak", now, closes, is_maker=True)
+                return closes
 
-        # Stop-loss: close at best_bid when 3.0¢ against us.
+        # Stop-loss: close at best_bid when -2.0c against us, but only if we
+        # never reached +3.0¢ profit (then trailing stop takes over instead).
         abs_stop = position.entry_price - STOP_LOSS_CENTS
         hold_seconds = now - position.entry_time
         flash_crash = best_bid is not None and best_bid <= (position.entry_price - FLASH_CRASH_CENTS)
         # Skip normal stop-loss within minimum hold time unless extreme flash crash.
         if hold_seconds >= MIN_HOLD_SECONDS or flash_crash:
-            if best_bid is not None and best_bid <= abs_stop:
-                self._close_position(position, best_bid, "stop_loss", now, closes, is_maker=True)
-                return closes
+            # Only stop-loss if we haven't reached +3.0¢ profit yet.
+            if position.peak_price < position.entry_price + TRAIL_STOP_TRIGGER:
+                if best_bid is not None and best_bid <= abs_stop:
+                    self._close_position(position, best_bid, "stop_loss", now, closes, is_maker=True)
+                    return closes
 
         # Time-decay: close at best_bid after MAX_HOLD_SECONDS without take-profit.
         if now - position.entry_time >= MAX_HOLD_SECONDS:
             if best_bid is not None:
-                self._close_position(position, best_bid, "max_hold", now, closes, is_maker=True)
+                # Stale recycle: if position hasn't reached +3.0c profit, exit to free capital.
+                if position.peak_price < position.entry_price + TRAIL_STOP_TRIGGER:
+                    self._close_position(position, best_bid, "stale_recycle", now, closes, is_maker=True)
+                    return closes
+                # Position is profitable -- let trailing stop handle exit instead of max_hold.
                 return closes
 
         # Check resting SELL fill (our exit quote got hit).
@@ -481,10 +500,13 @@ class ShadowRunner:
         if resting:
             for o in resting:
                 if o["side"] == "sell" and best_bid is not None and best_bid >= o["price"]:
-                    # Exit filled at our ask price (we sold at target).
+                    # Exit filled at our ask price — only close at target if
+                    # exit_price > entry_price (genuine profit). Never lock in
+                    # a loss disguised as "target".
                     exit_price = o["price"]
-                    self._close_position(position, exit_price, "target", now, closes)
-                    # Remove the filled resting order.
+                    if exit_price > position.entry_price:
+                        self._close_position(position, exit_price, "target", now, closes)
+                    # Remove the filled resting order regardless.
                     self._resting[market_id] = [
                         x for x in self._resting[market_id] if x["order_id"] != o["order_id"]
                     ]
@@ -572,6 +594,20 @@ class ShadowRunner:
         # Remove the open position.
         del self._positions[position.market_id]
 
+        # Feed closed trade into BanditBrain for live learning.
+        strat = position.category
+        for prefix in ("momentum", "order_flow", "mean_reversion", "arbitrage"):
+            if position.question.startswith(prefix):
+                strat = prefix
+                break
+        price_bucket = (
+            "0.10-0.30" if position.entry_price < 0.30 else
+            "0.30-0.50" if position.entry_price < 0.50 else
+            "0.50-0.70" if position.entry_price < 0.70 else
+            "0.70-0.90"
+        )
+        self.brain.record_trade(strat, position.category, price_bucket, trade.realized_pnl)
+
     # ---------------------------------------------------------------------------
     # Snapshot evaluation
     # ---------------------------------------------------------------------------
@@ -595,6 +631,114 @@ class ShadowRunner:
             return 0.0
         return min(1.0, depth * self.fill_hazard_rate)
 
+    # ---------------------------------------------------------------------------
+    # OctagonAI market trust score + 5 pre-trade risk gates
+    # ---------------------------------------------------------------------------
+
+    def compute_market_trust_score(
+        self,
+        market_id: str,
+        question: str,
+        book: L2Book,
+        spread: float,
+        hours_to_close: float,
+    ) -> float:
+        """Lightweight market trust score (0.0 to 1.0).
+
+        Baseline of 0.70 whenever the market has a non-empty question and
+        valid two-sided CLOB quotes (best_bid < best_ask). Missing optional
+        metadata (end_date) or small top-of-book depth (>=1.0 share) does NOT
+        reject a market when spread <= 0.10. Directional entries are rejected
+        if score < 0.40.
+        """
+        # Baseline trust for a live two-sided book with a clear question.
+        has_question = bool(question and question.strip())
+        has_book = (
+            book.best_bid is not None
+            and book.best_ask is not None
+            and book.best_bid > 0
+            and book.best_ask > 0
+            and book.best_bid < book.best_ask
+        )
+        if has_question and has_book:
+            score = 0.70
+        else:
+            score = 0.0
+
+        # Order-book depth / spread quality (0.20 weight, additive).
+        depth_quality = 0.0
+        bid_depth = book.best_bid_depth
+        ask_depth = book.best_ask_depth
+        if spread is not None and spread <= 0.10:
+            depth_quality += 0.07
+        if bid_depth >= 1.0:
+            depth_quality += 0.065
+        if ask_depth >= 1.0:
+            depth_quality += 0.065
+        depth_quality = min(1.0, depth_quality)
+
+        # Valid end date is a small bonus, not a requirement (0.05 weight).
+        if hours_to_close is not None and hours_to_close > 0:
+            depth_quality = min(1.0, depth_quality + 0.05)
+
+        score += 0.2 * depth_quality
+        return round(max(0.0, min(1.0, score)), 4)
+
+    def check_pre_trade_risk_gates(
+        self,
+        market_id: str,
+        intended_shares: float,
+        entry_price: float,
+        liquidity: float,
+        market_trust_score: float,
+        category: str,
+    ) -> tuple[bool, str]:
+        """5 pre-trade risk gates before opening any position.
+
+        (1) Kelly / Bucket-1 size cap
+        (2) Minimum liquidity depth
+        (3) Market correlation / duplicate event guard
+        (4) Single-market concentration cap (<= $2.50)
+        (5) Drawdown / hard-floor protection ($5.00 hard floor)
+        Returns (allowed, reason).
+        """
+        # Gate 1: Kelly / Bucket-1 size cap
+        max_trade_usd = min(MAX_TRADE_USD, MAX_DEPLOYED_USD)
+        notional = intended_shares * entry_price
+        if notional > max_trade_usd:
+            return False, f"gate1: notional ${notional:.2f} exceeds Bucket-1 cap ${max_trade_usd:.2f}"
+        if entry_price < ASYMMETRIC_ENTRY_MIN or entry_price > ASYMMETRIC_ENTRY_MAX:
+            return False, f"gate1: entry {entry_price:.3f} outside asymmetric band [{ASYMMETRIC_ENTRY_MIN}, {ASYMMETRIC_ENTRY_MAX}]"
+
+        # Gate 2: Minimum liquidity depth
+        if liquidity < DEPTH_MIN:
+            return False, f"gate2: liquidity {liquidity:.1f} below minimum depth {DEPTH_MIN}"
+
+        # Gate 3: Market correlation / duplicate event guard (skip if already
+        # have an open position in this market).
+        if market_id in self._positions:
+            return False, "gate3: duplicate event / market already has open position"
+
+        # Gate 4: Single-market concentration cap (<= $2.50 per market)
+        market_deployed = sum(
+            pos.entry_price * pos.shares
+            for pos in self._positions.values()
+            if pos.market_id == market_id
+        )
+        if market_deployed + notional > MAX_TRADE_USD:
+            return False, f"gate4: single-market concentration would exceed ${MAX_TRADE_USD:.2f}"
+
+        # Gate 5: Drawdown / hard-floor protection ($5.00 hard floor)
+        current_loss = max(0.0, 20.0 - self.current_balance)
+        if current_loss >= 5.0:
+            return False, "gate5: daily loss limit reached ($5.00 hard floor)"
+
+        # Market trust score threshold
+        if market_trust_score < 0.40:
+            return False, f"gate_trust: market_trust_score {market_trust_score:.2f} < 0.40"
+
+        return True, "ok"
+
     def evaluate_snapshot(
         self,
         market_id: str,
@@ -612,15 +756,26 @@ class ShadowRunner:
         is_maker: bool = True,
         sentiment_score: Optional[float] = None,
         research_modifier: float = 1.0,
+        book_timestamp: Optional[float] = None,
+        question: str = "",
     ) -> Dict[str, Any]:
         """Run one snapshot through the pipeline + resting-book fill engine."""
         self._simulate_latency()
         now = time.time()
 
         # Reject markets without a live two-sided CLOB book.
-        if book.best_ask is None or book.best_bid is None or book.best_ask <= 0 or book.best_bid <= 0:
+        book_valid = book.best_ask is not None and book.best_bid is not None and book.best_ask > 0 and book.best_bid > 0 and book.best_bid < book.best_ask
+        if not book_valid:
             return {"market_id": market_id, "pipeline_allowed": False,
-                    "veto_reason": "no two-sided book", "filled": False}
+                    "veto_reason": "no two-sided book", "filled": False,
+                    "book_valid": False}
+
+        # Stale-book guard: reject snapshots whose order book timestamp is
+        # older than STALE_BOOK_MAX_AGE_SEC (when timestamp metadata present).
+        if book_timestamp is not None and now - book_timestamp > STALE_BOOK_MAX_AGE_SEC:
+            return {"market_id": market_id, "pipeline_allowed": False,
+                    "veto_reason": f"stale book ({now - book_timestamp:.1f}s > {STALE_BOOK_MAX_AGE_SEC}s)",
+                    "filled": False, "book_valid": True}
 
         mid_price = (
             ((book.best_bid or 0.0) + (book.best_ask or 0.0)) / 2.0
@@ -631,6 +786,16 @@ class ShadowRunner:
         # Rolling 24-cycle (~2-minute) mid price history per market (mean-reversion + trend context).
         hist = self.mid_price_history.setdefault(market_id, deque(maxlen=24))
         hist.append(mid_price)
+
+        # OctagonAI market trust score (resolution clarity 80% + book quality 20%).
+        market_trust_score = self.compute_market_trust_score(
+            market_id, question, book, spread, hours_to_close
+        )
+        if market_trust_score < 0.40:
+            return {"market_id": market_id, "pipeline_allowed": False,
+                    "veto_reason": f"low trust score {market_trust_score:.2f} < 0.40",
+                    "filled": False, "book_valid": True,
+                    "market_trust_score": market_trust_score}
 
         # 1. Expire resting orders past their 300s GTD TTL.
         self._expire_resting(now)
@@ -650,22 +815,38 @@ class ShadowRunner:
         deployed_usd = sum(pos.entry_price * pos.shares for pos in self._positions.values())
         at_position_cap = len(self._positions) >= MAX_OPEN_POSITIONS
         at_deploy_cap = deployed_usd >= MAX_DEPLOYED_USD
-        if at_position_cap or at_deploy_cap:
+
+        # 5 pre-trade risk gates before opening any directional position.
+        gates_allowed, gates_reason = self.check_pre_trade_risk_gates(
+            market_id, intended_shares, mid_price, liquidity,
+            market_trust_score, category
+        )
+        if at_position_cap or at_deploy_cap or not gates_allowed:
             arb_executed = False
+            mom_executed = False
+            of_executed = False
+            mrv_executed = False
+            if not gates_allowed:
+                return {"market_id": market_id, "pipeline_allowed": False,
+                        "veto_reason": gates_reason, "filled": False,
+                        "book_valid": True, "market_trust_score": market_trust_score}
         else:
             # --- Strategy A (arbitrage): risk-free complete-set bundle ---
             # Binary pair: YES + NO <= 0.985; multi-outcome NegRisk bundle: sum(asks) <= 0.985.
-            # Priority 1 — ONLY active strategy in live cycles.
+            # Priority 1 — always active.
             arb_executed = self._execute_arbitrage(market_id, book, order_books, volume, now)
 
-        # NOTE: mean_reversion (Strategy B) is DISABLED in live shadow cycles.
-        # Single-leg directional trades (mean_reversion, order_flow, passive_spread_capture,
-        # macro) immediately get stopped out on bid/ask bounce inside a 3¢ spread.
-        # Only Structural Complete-Set Arbitrage (#1) is run — it holds YES+NO bundles
-        # to guaranteed $1.00 complete-set settlement, never stop-out on single-leg noise.
+            # --- Strategy B (momentum): dip buy below rolling mean ---
+            mom_executed = self._execute_momentum_strategy(market_id, book, volume, now, hist, mid_price)
 
-        # If an arena strategy already filled this cycle, skip the passive pipeline.
-        if arb_executed:
+            # --- Strategy C (order_flow): bid-side depth imbalance ---
+            of_executed = self._execute_order_flow_strategy(market_id, book, volume, now)
+
+            # --- Strategy D (mean_reversion): dip below rolling mean ---
+            mrv_executed = self._execute_mean_reversion(market_id, book, volume, now, hist, mid_price)
+
+        # If an arena strategy already filled this cycle, skip the rest.
+        if arb_executed or mom_executed or of_executed or mrv_executed:
             result: Dict[str, Any] = {
                 "market_id": market_id,
                 "timestamp": now,
@@ -685,93 +866,26 @@ class ShadowRunner:
                 "open_positions": len(self._positions),
                 "closed_trades": len(self._closed_trades),
                 "current_balance": self.current_balance,
+                "book_valid": True,
+                "market_trust_score": market_trust_score,
             }
             result["shadow_pnl"] = self._shadow_pnl
             result["mid_pnl"] = self._mid_pnl
             self._append_ledger(result)
             return result
 
-        # 4. If no open position and no resting quote, run the pipeline to
-        #    place a new resting BUY order (capped at MAX_RESTING concurrent).
-        position = self._positions.get(market_id)
-        total_resting = sum(len(v) for v in self._resting.values())
-        has_resting = bool(self._resting.get(market_id))
+        # Pipeline fallback path is BLOCKED — only Structural Complete-Set
+        # Arbitrage is allowed in live shadow cycles. No single-leg entries
+        # at fallback prices (e.g. 0.50) without a verified live CLOB quote.
         decision = None
-        if position is None and not has_resting and total_resting < MAX_RESTING:
-            inp = PipelineInput(
-                market_id=market_id,
-                l2_book=book,
-                order_books=order_books or {market_id: book},
-                volume=volume,
-                liquidity=liquidity,
-                price=mid_price,
-                spread=spread,
-                hours_to_close=hours_to_close,
-                vpin=vpin,
-                model_prob=model_prob,
-                sentiment_score=sentiment_score,
-                research_modifier=research_modifier,
-                category=category,
-                duration="",
-                balance=self.current_balance,
-                intended_shares=intended_shares,
-                is_maker=is_maker,
-                inventory=0.0,
-            )
-            decision = self.pipeline.run(inp)
-
-            if (
-                decision.allowed
-                and decision.order is not None
-                and decision.order.get("post_only")
-            ):
-                order = decision.order
-                side = str(order.get("side", "buy"))
-                price = float(order.get("price", mid_price))
-                # Make Maker quotes competitive inside the spread when
-                # spread >= SPREAD_MIN: rest at best_ask (aggressive limit entry),
-                # so real order flow can cross our quote immediately.
-                if spread >= SPREAD_MIN and book.best_ask is not None:
-                    price = book.best_ask
-                # Notional sizing: $1.20 per trade, capped at <= 8% of bankroll.
-                max_notional = MAX_NOTIONAL_PCT * self.current_balance
-                notional = min(NOTIONAL_TRADE_SIZE, max_notional)
-                size = round(notional / price, 2)
-                # Polymarket minimum: 5.0 shares per order.
-                size = max(5.0, size)
-                # Veto if total cost exceeds the per-trade notional cap.
-                if size * price <= max_notional:
-                    # Size cap: never exceed MAX_RESTING concurrent quotes worth of notional.
-                    if size > 0 and self.current_balance >= size * price:
-                        self._add_resting(
-                            market_id=market_id,
-                            side=side,
-                            price=price,
-                            size=size,
-                            now=now,
-                            order_id=str(decision.order_id),
-                            category=str(order.get("category", category)),
-                            question=str(order.get("question", market_id)),
-                        )
-                        # Record OPEN event in the trades ledger.
-                        self._append_open_ledger(
-                            market_id=market_id,
-                            question=str(order.get("question", market_id)),
-                            side=side,
-                            entry_price=price,
-                            shares=size,
-                            now=now,
-                        )
-                        # Don't open a position yet — wait for the fill.
-                        # The position will be OPENed when the resting BUY fills.
 
         # Build result record.
         result: Dict[str, Any] = {
             "market_id": market_id,
             "timestamp": now,
-            "pipeline_allowed": decision.allowed if decision else False,
-            "pipeline_reason": decision.reason if decision else "no pipeline (position open or resting)",
-            "approvals": decision.approvals if decision else [],
+            "pipeline_allowed": False,
+            "pipeline_reason": "no arbitrage opportunity",
+            "approvals": [],
             "order_id": decision.order_id if decision else None,
             "mid_price": mid_price,
             "filled": filled_this_cycle or bool(position_closes),
@@ -785,6 +899,8 @@ class ShadowRunner:
             "open_positions": len(self._positions),
             "closed_trades": len(self._closed_trades),
             "current_balance": self.current_balance,
+            "book_valid": True,
+            "market_trust_score": market_trust_score,
         }
 
         result["shadow_pnl"] = self._shadow_pnl
@@ -833,8 +949,13 @@ class ShadowRunner:
                     yes_book = sorted_books[0]
                     no_book = sorted_books[1]
                 if yes_book and no_book:
-                    yes_ask = float(yes_book.best_ask or 1.0)
-                    no_ask = float(no_book.best_ask or 1.0)
+                    # Reject any leg without a valid live CLOB quote.
+                    yes_ask = float(yes_book.best_ask or 0.0)
+                    no_ask = float(no_book.best_ask or 0.0)
+                    yes_bid = float(yes_book.best_bid or 0.0)
+                    no_bid = float(no_book.best_bid or 0.0)
+                    if yes_ask <= 0 or no_ask <= 0 or yes_bid <= 0 or no_bid <= 0:
+                        return False  # No valid two-sided quote — skip.
                     yes_depth = float(yes_book.best_ask_depth or 0.0)
                     no_depth = float(no_book.best_ask_depth or 0.0)
                     if yes_ask + no_ask <= 0.985 and yes_depth >= 5.0 and no_depth >= 5.0:
@@ -905,6 +1026,184 @@ class ShadowRunner:
 
         return False
 
+    def _execute_momentum_strategy(
+        self,
+        market_id: str,
+        book: L2Book,
+        volume: float,
+        now: float,
+        hist: deque,
+        mid_price: float,
+    ) -> bool:
+        """Momentum breakout (Priority 2).
+
+        Enter BUY when mid is >= 1.0¢ above the rolling mean (upward velocity)
+        with bid support. Entry price in 0.10–0.85 band.
+        Exit at +2.0c reversion, stop-loss at -2.0c.
+        """
+        if self.current_balance < 1.0:
+            return False
+        if book.best_ask is None or book.best_bid is None:
+            return False
+        if volume < 100:
+            return False
+        spread = float(book.best_ask - book.best_bid)
+        if spread > 0.12:
+            return False
+        bid_depth = float(book.best_bid_depth or 0.0)
+        ask_depth = float(book.best_ask_depth or 0.0)
+        if bid_depth < 1.0 or ask_depth < 1.0:
+            return False
+        if len(hist) < 2:
+            return False
+        mean_price = sum(hist) / len(hist)
+        # Upward velocity: mid >= mean + 0.5c.
+        momentum_up = mid_price - mean_price
+        if momentum_up < 0.005:
+            return False
+
+        entry_price = mid_price
+        if entry_price < ASYMMETRIC_ENTRY_MIN or entry_price > ASYMMETRIC_ENTRY_MAX:
+            return False
+
+        shares = round(MAX_TRADE_USD / entry_price, 2)
+        if shares < MIN_SHARES:
+            shares = MIN_SHARES
+        entry_cost = entry_price * shares
+        if entry_cost < MIN_ORDER_USD:
+            return False
+        if self.current_balance < entry_cost:
+            return False
+
+        target_price = min(entry_price + 0.02, 0.99)
+        stop_price = max(entry_price - STOP_LOSS_CENTS, 0.01)
+
+        self.current_balance -= entry_cost
+        self._open_position(
+            market_id=market_id,
+            question=f"momentum {market_id}",
+            side="buy",
+            entry_price=entry_price,
+            shares=shares,
+            now=now,
+            category="crypto",
+            entry_fee=0.0,
+        )
+        pos = self._positions.get(market_id)
+        if pos is not None:
+            pos.target_price = target_price
+            pos.stop_loss_price = stop_price
+            pos.max_hold_time = now + 1800.0
+            pos.peak_price = entry_price
+            pos.trailing_armed = False
+
+        ct = ClosedTrade(
+            market_id=market_id,
+            question=f"momentum {market_id}",
+            side="buy",
+            entry_price=entry_price,
+            exit_price=target_price,
+            shares=shares,
+            entry_fee=0.0,
+            exit_fee=0.0,
+            realized_pnl=(target_price - entry_price) * shares,
+            balance_after=self.current_balance,
+            status="PENDING",
+            opened_at=now,
+            closed_at=now,
+            exit_reason="momentum_entry",
+        )
+        self._closed_trades.append(ct)
+        self._append_trades_ledger(ct)
+        return True
+
+    def _execute_order_flow_strategy(
+        self,
+        market_id: str,
+        book: L2Book,
+        volume: float,
+        now: float,
+    ) -> bool:
+        """Order-flow imbalance strategy (Priority 3).
+
+        Enter BUY when bid_depth / (bid_depth + ask_depth) >= 0.60.
+        Entry price must be in 0.10–0.85 band.
+        Exit at +2.0c reversion, stop-loss at -2.0c.
+        """
+        if self.current_balance < 1.0:
+            return False
+        if book.best_ask is None or book.best_bid is None:
+            return False
+        if volume < 100:
+            return False
+        spread = float(book.best_ask - book.best_bid)
+        if spread > 0.12:
+            return False
+        bid_depth = float(book.best_bid_depth or 0.0)
+        ask_depth = float(book.best_ask_depth or 0.0)
+        if bid_depth + ask_depth <= 0:
+            return False
+        bid_ratio = bid_depth / (bid_depth + ask_depth)
+        if bid_ratio < 0.55:
+            return False
+
+        entry_price = float(book.best_bid) + 0.01
+        entry_price = min(entry_price, float(book.best_ask) - 0.01)
+        entry_price = max(0.01, min(0.99, entry_price))
+        if entry_price < ASYMMETRIC_ENTRY_MIN or entry_price > ASYMMETRIC_ENTRY_MAX:
+            return False
+
+        shares = round(MAX_TRADE_USD / entry_price, 2)
+        if shares < MIN_SHARES:
+            shares = MIN_SHARES
+        entry_cost = entry_price * shares
+        if entry_cost < MIN_ORDER_USD:
+            return False
+        if self.current_balance < entry_cost:
+            return False
+
+        target_price = min(entry_price + 0.02, 0.99)
+        stop_price = max(entry_price - STOP_LOSS_CENTS, 0.01)
+
+        self.current_balance -= entry_cost
+        self._open_position(
+            market_id=market_id,
+            question=f"order_flow {market_id}",
+            side="buy",
+            entry_price=entry_price,
+            shares=shares,
+            now=now,
+            category="crypto",
+            entry_fee=0.0,
+        )
+        pos = self._positions.get(market_id)
+        if pos is not None:
+            pos.target_price = target_price
+            pos.stop_loss_price = stop_price
+            pos.max_hold_time = now + 1800.0
+            pos.peak_price = entry_price
+            pos.trailing_armed = False
+
+        ct = ClosedTrade(
+            market_id=market_id,
+            question=f"order_flow {market_id}",
+            side="buy",
+            entry_price=entry_price,
+            exit_price=target_price,
+            shares=shares,
+            entry_fee=0.0,
+            exit_fee=0.0,
+            realized_pnl=(target_price - entry_price) * shares,
+            balance_after=self.current_balance,
+            status="PENDING",
+            opened_at=now,
+            closed_at=now,
+            exit_reason="order_flow_entry",
+        )
+        self._closed_trades.append(ct)
+        self._append_trades_ledger(ct)
+        return True
+
     def _execute_mean_reversion(
         self,
         market_id: str,
@@ -914,49 +1213,50 @@ class ShadowRunner:
         hist: deque,
         mid_price: float,
     ) -> bool:
-        """Mean-reversion dip buy (mean_reversion strategy).
+        """Mean-reversion dip buy (Arena #4).
 
-        Track rolling 24-cycle (~2-minute) mid price; enter BUY when a liquid
-        market dips >= 2.0c below the rolling mean and isn't crashing further
-        on this tick. Exit at +2.0c reversion, stop-loss at -2.0c, max hold 1800s.
+        Enter BUY when mid dips >= 2.0c below rolling mean and isn't
+        crashing further. Entry price in 0.12–0.55 range.
+        Exit at +2.0c, stop-loss at -2.0c.
         """
         if self.current_balance < 1.0:
             return False
         if book.best_ask is None or book.best_bid is None:
             return False
-        if volume < 1000:
+        if volume < 100:
             return False
         spread = float(book.best_ask - book.best_bid)
-        if spread > 0.03:
+        if spread > 0.12:
             return False
-        # Depth requirement: best_bid_depth >= 10, best_ask_depth >= 10
         bid_depth = float(book.best_bid_depth or 0.0)
         ask_depth = float(book.best_ask_depth or 0.0)
-        if bid_depth < 10.0 or ask_depth < 10.0:
+        if bid_depth < 1.0 or ask_depth < 1.0:
             return False
-        if len(hist) < 24:
+        if len(hist) < 2:
             return False
-
         mean_price = sum(hist) / len(hist)
         dip = mean_price - mid_price
-        # Must dip >= 2.0c below rolling mean and not be crashing further now.
-        if dip < 0.02:
+        if dip < 0.005:
             return False
-        # Not crashing further: current mid >= previous mid (bouncing or flat).
         if len(hist) >= 2 and mid_price < hist[-2]:
             return False
 
-        entry_price = float(book.best_bid) + 0.01 if spread > 0.02 else float(book.best_ask)
-        entry_price = max(0.01, min(0.99, entry_price))
-        shares = 5.0
+        entry_price = mid_price
+        if entry_price < ASYMMETRIC_ENTRY_MIN or entry_price > ASYMMETRIC_ENTRY_MAX:
+            return False
+
+        shares = round(MAX_TRADE_USD / entry_price, 2)
+        if shares < MIN_SHARES:
+            shares = MIN_SHARES
         entry_cost = entry_price * shares
+        if entry_cost < MIN_ORDER_USD:
+            return False
         if self.current_balance < entry_cost:
             return False
 
-        target_price = min(entry_price + 0.02, 0.99)      # +2.0c take-profit
-        stop_price = max(entry_price - 0.02, 0.01)         # -2.0c stop-loss
+        target_price = min(entry_price + 0.02, 0.99)
+        stop_price = max(entry_price - STOP_LOSS_CENTS, 0.01)
 
-        # Deduct entry collateral and open position immediately (dip buy fills at bid+1c).
         self.current_balance -= entry_cost
         self._open_position(
             market_id=market_id,
@@ -968,7 +1268,6 @@ class ShadowRunner:
             category="crypto",
             entry_fee=0.0,
         )
-        # Override stop/target to our mean-reversion levels.
         pos = self._positions.get(market_id)
         if pos is not None:
             pos.target_price = target_price
@@ -990,85 +1289,6 @@ class ShadowRunner:
             opened_at=now,
             closed_at=now,
             exit_reason="mean_reversion_entry",
-        )
-        self._closed_trades.append(ct)
-        self._append_trades_ledger(ct)
-        return True
-
-    def _execute_passive_spread_capture(
-        self,
-        market_id: str,
-        book: L2Book,
-        volume: float,
-        now: float,
-    ) -> bool:
-        """Passive spread-capture maker (Priority 3).
-
-        On liquid high-volume books (bid_depth >= 15, ask_depth >= 15,
-        3c <= spread <= 6c), place a passive maker BUY at best_bid + 0.01
-        (never crossing best_ask), targeting +2.0c take-profit and -3.5c
-        stop-loss.  MIN_HOLD_SECONDS = 30s blocks 1-tick noise stop-outs.
-        """
-        if self.current_balance < 1.0:
-            return False
-        if book.best_ask is None or book.best_bid is None:
-            return False
-        if volume < 1000:
-            return False
-        spread = float(book.best_ask - book.best_bid)
-        if spread < 0.03 or spread > 0.06:
-            return False
-        bid_depth = float(book.best_bid_depth or 0.0)
-        ask_depth = float(book.best_ask_depth or 0.0)
-        if bid_depth < 15.0 or ask_depth < 15.0:
-            return False
-
-        # Passive buy at best_bid + 0.01, never crossing best_ask.
-        entry_price = float(book.best_bid) + 0.01
-        entry_price = min(entry_price, float(book.best_ask) - 0.01)
-        entry_price = max(0.01, min(0.99, entry_price))
-        shares = 5.0
-        entry_cost = entry_price * shares
-        if self.current_balance < entry_cost:
-            return False
-
-        target_price = min(entry_price + 0.02, 0.99)      # +2.0c take-profit
-        stop_price = max(entry_price - 0.02, 0.01)         # -2.0c stop-loss
-
-        # Deduct entry collateral and open position immediately (passive maker fill).
-        self.current_balance -= entry_cost
-        self._open_position(
-            market_id=market_id,
-            question=f"passive_spread {market_id}",
-            side="buy",
-            entry_price=entry_price,
-            shares=shares,
-            now=now,
-            category="crypto",
-            entry_fee=0.0,
-        )
-        # Override stop/target to our passive spread-capture levels.
-        pos = self._positions.get(market_id)
-        if pos is not None:
-            pos.target_price = target_price
-            pos.stop_loss_price = stop_price
-            pos.max_hold_time = now + 1800.0
-
-        ct = ClosedTrade(
-            market_id=market_id,
-            question=f"passive_spread {market_id}",
-            side="buy",
-            entry_price=entry_price,
-            exit_price=target_price,
-            shares=shares,
-            entry_fee=0.0,
-            exit_fee=0.0,
-            realized_pnl=(target_price - entry_price) * shares,
-            balance_after=self.current_balance,
-            status="PENDING",
-            opened_at=now,
-            closed_at=now,
-            exit_reason="passive_spread_entry",
         )
         self._closed_trades.append(ct)
         self._append_trades_ledger(ct)

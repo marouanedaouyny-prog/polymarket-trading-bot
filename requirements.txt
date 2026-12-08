@@ -20,11 +20,15 @@ xgboost>=2.0.0
 lightgbm>=4.0.0
 torch>=2.0.0
 
+# --- TUI (Cinematic Command Center) ---
+textual>=0.85
+rich>=13.0.0
+
 # --- Time Series ---
 timesfm[torch]>=2.0.0
 
 # --- Polymarket SDK ---
-polymarket-client>=0.1.0b6
+polymarket-client>=0.12.0
 py-clob-client-v2>=1.0.1
 py-builder-relayer-client>=0.0.2
 
@@ -48,3 +52,8 @@ click>=7.1,<8.2
 openai>=2.26.0,<3.0.0
 setuptools>=82.0.1
 websockets>=13,<16
+terminal-ascii-art>=1.0.1
+terminal-ascii-art>=1.0.1
+terminal-ascii-art>=1.0.1
+terminal-ascii-art>=1.0.1
+terminal-ascii-art>=1.0.1

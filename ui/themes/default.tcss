@@ -1,0 +1,623 @@
+Screen {
+
+    background: #0a0e14;
+
+    color: #e5e7eb;
+
+    layout: vertical;
+
+}
+
+#terminal-shell {
+
+    width: 100%;
+
+    height: 1fr;
+
+    border: solid #1f2937;
+
+    background: #0a0e14;
+
+}
+
+#terminal-shell.mode-live {
+
+    border: solid #ef4444;
+
+}
+
+#scanline-banner {
+
+    display: none;
+
+    height: 1;
+
+    background: #164e63;
+
+    color: #22d3ee;
+
+    text-style: bold;
+
+    content-align: center middle;
+
+}
+
+#scanline-banner.active {
+
+    display: block;
+
+}
+
+#top-header {
+
+    height: 3;
+
+    background: #11161f;
+
+    border-bottom: solid #1f2937;
+
+    padding: 0 1;
+
+    layout: horizontal;
+
+    align: left middle;
+
+}
+
+#top-header.risk-alert {
+
+    border-bottom: heavy #ef4444;
+
+}
+
+#header-left {
+
+    width: 60%;
+
+    height: 100%;
+
+    layout: horizontal;
+
+    align: left middle;
+
+}
+
+#header-right {
+
+    width: 40%;
+
+    height: 100%;
+
+    layout: horizontal;
+
+    align: right middle;
+
+}
+
+.brand-title {
+
+    color: #e5e7eb;
+
+    text-style: bold;
+
+    padding-right: 1;
+
+}
+
+.brand-ver {
+
+    color: #7d8594;
+
+    padding-right: 2;
+
+}
+
+#mode-badge {
+
+    min-width: 8;
+
+    height: 1;
+
+    padding: 0 1;
+
+    background: #22d3ee;
+
+    color: #0a0e14;
+
+    text-style: bold;
+
+    border: none;
+
+    margin-right: 1;
+
+}
+
+#mode-badge.live {
+
+    background: #ef4444;
+
+    color: #0a0e14;
+
+}
+
+#ws-status {
+
+    height: 1;
+
+    padding: 0 1;
+
+    background: #171e2b;
+
+    color: #9ca3af;
+
+    border: none;
+
+    margin-right: 1;
+
+}
+
+#header-pnl {
+
+    padding-right: 2;
+
+}
+
+#replay-pill {
+
+    display: none;
+
+    padding: 0 1;
+
+    background: #f59e0b;
+
+    color: #0a0e14;
+
+    text-style: bold;
+
+    margin-right: 1;
+
+}
+
+#replay-pill.visible {
+
+    display: block;
+
+}
+
+#main-grid {
+
+    width: 100%;
+
+    height: 1fr;
+
+    layout: horizontal;
+
+    border-bottom: solid #1f2937;
+
+}
+
+#agent-rail {
+
+    width: 32;
+
+    height: 100%;
+
+    background: #11161f;
+
+    border-right: solid #1f2937;
+
+    padding: 0 1;
+
+    layout: vertical;
+
+}
+
+.rail-header {
+
+    height: 2;
+
+    layout: horizontal;
+
+    align: left middle;
+
+    border-bottom: solid #1f2937;
+
+    margin-bottom: 1;
+
+}
+
+.rail-title {
+
+    width: 1fr;
+
+    color: #9ca3af;
+
+    text-style: bold;
+
+}
+
+.agent-card {
+
+    height: 4;
+
+    background: #171e2b;
+
+    border: solid #1f2937;
+
+    padding: 0 1;
+
+    layout: horizontal;
+
+}
+
+.agent-card.active {
+
+    border: solid #22d3ee;
+
+}
+
+.agent-glyph {
+
+    width: 6;
+
+    height: 3;
+
+}
+
+.agent-info {
+
+    width: 1fr;
+
+    height: 3;
+
+}
+
+.handoff-rail {
+
+    height: 1;
+
+    color: #1f2937;
+
+    padding-left: 2;
+
+}
+
+.handoff-rail.pulse {
+
+    color: #22d3ee;
+
+    text-style: bold;
+
+}
+
+#agent-fps-footer {
+
+    height: 1;
+
+    color: #7d8594;
+
+    dock: bottom;
+
+}
+
+#center-stage {
+
+    width: 1fr;
+
+    height: 100%;
+
+    background: #0a0e14;
+
+    layout: vertical;
+
+}
+
+#surface-topbar {
+
+    height: 3;
+
+    background: #11161f;
+
+    border-bottom: solid #1f2937;
+
+    padding: 0 1;
+
+    layout: horizontal;
+
+    align: left middle;
+
+}
+
+#surface-title {
+
+    width: 1fr;
+
+}
+
+#btn-drop-trade {
+
+    background: #22d3ee;
+
+    color: #0a0e14;
+
+    text-style: bold;
+
+    border: none;
+
+    height: 1;
+
+    margin-right: 1;
+
+}
+
+#btn-replay {
+
+    background: #171e2b;
+
+    color: #e5e7eb;
+
+    border: none;
+
+    height: 1;
+
+}
+
+#ascii-surface-view {
+
+    width: 100%;
+
+    height: 1fr;
+
+    content-align: center middle;
+
+    padding: 0 1;
+
+}
+
+#surface-axis-bar {
+
+    height: 2;
+
+    background: #11161f;
+
+    border-top: solid #1f2937;
+
+    padding: 0 1;
+
+    layout: horizontal;
+
+    align: left middle;
+
+    color: #7d8594;
+
+}
+
+#risk-rail {
+
+    width: 32;
+
+    height: 100%;
+
+    background: #11161f;
+
+    border-left: solid #1f2937;
+
+    padding: 0 1;
+
+    layout: vertical;
+
+}
+
+#risk-rail.warn {
+
+    border-left: heavy #f59e0b;
+
+}
+
+#risk-rail.alert {
+
+    border-left: heavy #ef4444;
+
+}
+
+#risk-rail.hidden-rail {
+
+    display: none;
+
+}
+
+.risk-card {
+
+    height: auto;
+
+    min-height: 4;
+
+    background: #0a0e14;
+
+    border: solid #1f2937;
+
+    padding: 0 1;
+
+    margin-bottom: 1;
+
+}
+
+.risk-card.warn {
+
+    border: solid #f59e0b;
+
+}
+
+.risk-card.alert {
+
+    border: solid #ef4444;
+
+}
+
+#bottom-deck {
+
+    height: 9;
+
+    width: 100%;
+
+    background: #11161f;
+
+    border-bottom: solid #1f2937;
+
+    layout: horizontal;
+
+}
+
+#bottom-deck.compact {
+
+    height: 6;
+
+}
+
+#command-deck {
+
+    width: 1fr;
+
+    height: 100%;
+
+    border-right: solid #1f2937;
+
+    padding: 0 1;
+
+    layout: vertical;
+
+}
+
+#cmd-input {
+
+    height: 3;
+
+    background: #0a0e14;
+
+    border: solid #1f2937;
+
+    color: #e5e7eb;
+
+}
+
+#cmd-input:focus {
+
+    border: solid #22d3ee;
+
+}
+
+#cmd-output {
+
+    height: 2;
+
+    color: #9ca3af;
+
+}
+
+#trade-tape-panel {
+
+    width: 1fr;
+
+    height: 100%;
+
+    padding: 0 1;
+
+    layout: vertical;
+
+}
+
+#trade-tape-list {
+
+    height: 1fr;
+
+    background: #0a0e14;
+
+    border: solid #1f2937;
+
+}
+
+#app-footer {
+
+    height: 1;
+
+    background: #0a0e14;
+
+    color: #7d8594;
+
+    padding: 0 1;
+
+    layout: horizontal;
+
+}
+
+Screen.high-contrast,
+
+Screen.high-contrast #terminal-shell,
+
+Screen.high-contrast #center-stage,
+
+Screen.high-contrast .risk-card,
+
+Screen.high-contrast #cmd-input,
+
+Screen.high-contrast #trade-tape-list {
+
+    background: #000000;
+
+    color: #ffffff;
+
+}
+
+Screen.high-contrast #top-header,
+
+Screen.high-contrast #agent-rail,
+
+Screen.high-contrast #risk-rail,
+
+Screen.high-contrast #bottom-deck,
+
+Screen.high-contrast #surface-topbar,
+
+Screen.high-contrast #surface-axis-bar {
+
+    background: #0a0a0a;
+
+    border: solid #ffffff;
+
+}
+
+Screen.high-contrast .agent-card {
+
+    background: #141414;
+
+    border: solid #d1d5db;
+
+}
+
+Screen.high-contrast .agent-card.active {
+
+    border: heavy #00ffff;
+
+}
+
+ModalScreen {
+
+    align: center middle;
+
+    background: rgba(10, 14, 20, 0.85);
+
+}
+
+#modal-box {
+
+    width: 70;
+
+    height: auto;
+
+    background: #11161f;
+
+    border: heavy #22d3ee;
+
+    padding: 1 2;
+
+}
