@@ -38,6 +38,7 @@ class MarketSnapshot:
     current_price: float
     days_left: int
     question: str = ""
+    metadata: dict = field(default_factory=dict)  # optional: yes_token_id, strike, etc.
 
 
 @dataclass
@@ -592,12 +593,14 @@ class MonteCarloStrategy(BaseStrategy):
         kelly_fraction: float = 0.25,
         category: str = "crypto",
         balance: float = 100.0,
+        yes_token_id: str = None,
     ):
         self.n_sims = n_sims
         self.min_edge = min_edge
         self.kelly_fraction = kelly_fraction
         self.category = category
         self.balance = balance
+        self.yes_token_id = yes_token_id
 
     def generate_signal(self, snapshot: MarketSnapshot) -> Signal:
         import logging
@@ -617,10 +620,17 @@ class MonteCarloStrategy(BaseStrategy):
         engine = MonteCarloEngine()
         volatility = engine.estimate_volatility(prices)
         spot = snapshot.current_price
-        # Strike: derive from market — use 0.50 as neutral threshold when
-        # the snapshot doesn't carry an explicit strike. In production
-        # this should be replaced by the market's resolution threshold.
-        strike = 0.50
+
+        # --- Strike extraction (Phase 7): parse threshold from the market
+        # question; never guess. No parseable strike → HOLD. ---
+        from src.monte_carlo.market import extract_strike
+
+        strike = extract_strike(snapshot.question or "")
+        if strike is None:
+            return self._hold(
+                snapshot,
+                "monte carlo: no parseable strike in question (expected 'above $X')",
+            )
 
         mc = engine.simulate_gbm(
             current_price=spot,
@@ -636,20 +646,27 @@ class MonteCarloStrategy(BaseStrategy):
                 f"monte carlo timeout: {mc.runtime_ms:.0f}ms > {_cfg.MC_MAX_RUNTIME_MS}ms",
             )
 
-        # Orderbook from snapshot prices (last two points as bid/ask proxy).
-        # Production should pass a real L2 book; proxy keeps the strategy
-        # usable within the existing MarketSnapshot contract.
-        if len(prices) >= 2:
-            bid = min(prices[-2], prices[-1])
-            ask = max(prices[-2], prices[-1])
+        # --- Real L2 book (Phase 7): fetch from CLOB when the caller has
+        # supplied a YES token id via snapshot.metadata or strategy init.
+        # No token / fetch failure → HOLD (never trade on a proxied book). ---
+        token_id = None
+        if isinstance(getattr(snapshot, "metadata", None), dict):
+            token_id = snapshot.metadata.get("yes_token_id") or snapshot.metadata.get("token_id")
+        if not token_id:
+            token_id = getattr(self, "yes_token_id", None)
+
+        if token_id:
+            from src.monte_carlo.market import fetch_orderbook
+
+            book = fetch_orderbook(str(token_id))
+            if book is None:
+                return self._hold(snapshot, "monte carlo: L2 book unavailable (fetch failed)")
         else:
-            bid = ask = spot
-        book = OrderBook(
-            best_bid=max(0.0, bid),
-            best_ask=min(1.0, ask),
-            bid_size=sum(snapshot.volumes[-5:]) if snapshot.volumes else 1000.0,
-            ask_size=sum(snapshot.volumes[-5:]) if snapshot.volumes else 1000.0,
-        )
+            # No token known — cannot price the trade against a real book.
+            return self._hold(
+                snapshot,
+                "monte carlo: no YES token id available for L2 book fetch",
+            )
 
         ef = EdgeFilter(min_edge=self.min_edge)
         edge = ef.compute_edge(mc, book, category=self.category)
