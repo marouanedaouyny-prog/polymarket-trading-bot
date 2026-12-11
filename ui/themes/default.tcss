@@ -508,9 +508,11 @@ Screen {
 
 #cmd-output {
 
-    height: 2;
+    height: 6;
 
     color: #9ca3af;
+
+    overflow-y: auto;
 
 }
 
