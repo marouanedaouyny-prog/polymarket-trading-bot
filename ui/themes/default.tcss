@@ -238,7 +238,7 @@ Screen {
 
 .agent-card {
 
-    height: 4;
+    height: 3;
 
     background: #171e2b;
 
@@ -430,7 +430,7 @@ Screen {
 
     height: auto;
 
-    min-height: 4;
+    min-height: 3;
 
     background: #0a0e14;
 
