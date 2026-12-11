@@ -183,7 +183,7 @@ class PolymarketCommandCenter(App[None]):
                 with Vertical(id="agent-rail"):
                     with Horizontal(classes="rail-header"):
                         yield Static("AGENTS // HIERARCHY", classes="rail-title")
-                        yield Button("PULSE", id="btn-pulse")
+                        
                     for idx, (name, _) in enumerate(AGENT_NAMES):
                         with Horizontal(
                             id=f"agent-card-{idx}",
@@ -198,7 +198,7 @@ class PolymarketCommandCenter(App[None]):
                 with Vertical(id="center-stage"):
                     with Horizontal(id="surface-topbar"):
                         yield Static("3D P&L SURFACE // TERRAIN  [#22d3ee]ORBIT: AUTO[/]", id="surface-title")
-                        yield Button("DROP TRADE", id="btn-drop-trade")
+                        
                         yield Button("▶ REPLAY", id="btn-replay")
                     yield Static("", id="ascii-surface-view")
                     yield Static("", id="surface-axis-bar")
@@ -206,7 +206,7 @@ class PolymarketCommandCenter(App[None]):
                 with Vertical(id="risk-rail"):
                     with Horizontal(classes="rail-header"):
                         yield Static("RISK // TELEMETRY", classes="rail-title")
-                        yield Button("TEST LIMIT", id="btn-risk-sim")
+                        
                     yield Static("", id="card-kelly", classes="risk-card")
                     yield Static("", id="card-drawdown", classes="risk-card")
                     yield Static("", id="card-streak", classes="risk-card")
@@ -445,7 +445,7 @@ class PolymarketCommandCenter(App[None]):
 
         self.query_one("#surface-axis-bar", Static).update(
             f"[#22d3ee bold]BANKROLL[/] $20.00   "
-            f"[#22c55e bold]EQUITY[/] {'' if s.session_pnl >= 0 else '-'} ${abs(s.session_pnl):,.2f}   "
+            f"[#22c55e bold]EQUITY[/] ${s.total_equity:,.2f}   "
             f"[#7d8594]CYCLE[/] #{s.cycle} ({s.elapsed_ms:.0f}ms)   "
             f"[#7d8594]FETCHED[/] {s.fetched}   [#7d8594]VETTED[/] {s.vetted}   "
             f"[#7d8594]OPEN[/] {s.open_positions}   │   "
@@ -524,14 +524,11 @@ class PolymarketCommandCenter(App[None]):
             self._request_mode_switch("LIVE" if self.snapshot.mode == "PAPER" else "PAPER")
         elif bid == "ws-status":
             self._toggle_ws()
-        elif bid == "btn-pulse":
-            self.run_worker(self._trigger_handoff_pulse())
-        elif bid == "btn-drop-trade":
-            self._simulate_trade_drop()
+        
+        
         elif bid == "btn-replay":
             self.action_toggle_replay()
-        elif bid == "btn-risk-sim":
-            self._cycle_risk_sim()
+        
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         if isinstance(event.item, TradeListItem):

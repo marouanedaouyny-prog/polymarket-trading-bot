@@ -185,6 +185,12 @@ class ShadowRunner:
         self.system_halted = False
         self.timeout_freeze = False  # freeze stop-loss exits on timeout
         self.mid_price_history: Dict[str, deque] = {}  # toxic flow detection
+        try:
+            from src.ml.market_predictor import MarketPredictor
+            self.market_predictor = MarketPredictor()
+            self.market_predictor.load_model()
+        except Exception:
+            self.market_predictor = None
 
     # ------------------------------------------------------------------
     # Resting book management
@@ -845,8 +851,11 @@ class ShadowRunner:
             # --- Strategy D (mean_reversion): dip below rolling mean ---
             mrv_executed = self._execute_mean_reversion(market_id, book, volume, now, hist, mid_price)
 
+            # --- Strategy E (monte_carlo): GBM fair probability + fee-adjusted Kelly edge ---
+            mc_executed = self._execute_monte_carlo_strategy(market_id, book, volume, now, mid_price, question)
+
         # If an arena strategy already filled this cycle, skip the rest.
-        if arb_executed or mom_executed or of_executed or mrv_executed:
+        if arb_executed or mom_executed or of_executed or mrv_executed or mc_executed:
             result: Dict[str, Any] = {
                 "market_id": market_id,
                 "timestamp": now,
@@ -1289,6 +1298,115 @@ class ShadowRunner:
             opened_at=now,
             closed_at=now,
             exit_reason="mean_reversion_entry",
+        )
+        self._closed_trades.append(ct)
+        self._append_trades_ledger(ct)
+        return True
+
+    def _execute_monte_carlo_strategy(
+        self,
+        market_id: str,
+        book: L2Book,
+        volume: float,
+        now: float,
+        mid_price: float,
+        question: str,
+    ) -> bool:
+        """Monte Carlo GBM + Edge + Kelly Strategy (Arena #5).
+        Extracts strike via Phase 7 market module, runs Monte Carlo GBM simulation,
+        filters by fee-adjusted net edge >= MC_MIN_EDGE (0.04) and CI clearance,
+        and sizes position via fractional Kelly on the 0.00 bankroll.
+        """
+        if self.current_balance < 1.0:
+            return False
+        if book.best_ask is None or book.best_bid is None:
+            return False
+        if volume < 500:
+            return False
+
+        try:
+            from src.monte_carlo.market import extract_strike
+            from src.monte_carlo.engine import MonteCarloEngine
+            from src.monte_carlo.edge import EdgeFilter, OrderBook
+            from src.monte_carlo.sizing import size_position
+            from src.utils.config import config as _cfg
+        except ImportError:
+            return False
+
+        strike = extract_strike(question)
+        engine = MonteCarloEngine()
+        vol = 0.35
+        if strike is not None:
+            mc = engine.simulate_gbm(current_price=mid_price, strike=strike, time_to_expiry=30.0, volatility=vol, n_sims=2000)
+        else:
+            pred_p = mid_price
+            if self.market_predictor and self.market_predictor.is_trained:
+                try:
+                    pred_p = self.market_predictor.predict_win_probability(price=mid_price, volume=volume, question=question)
+                except Exception:
+                    pass
+            mc = engine.simulate_gbm(current_price=pred_p, strike=0.50, time_to_expiry=30.0, volatility=vol, n_sims=1000)
+        
+        ef = EdgeFilter(min_edge=getattr(_cfg, 'MC_MIN_EDGE', 0.04))
+        ob = OrderBook(best_bid=book.best_bid, best_ask=book.best_ask, bid_size=book.best_bid_depth, ask_size=book.best_ask_depth)
+        edge = ef.compute_edge(mc, ob, category='crypto')
+
+        if not edge.passes or edge.net_edge < 0.04:
+            return False
+
+        sizing = size_position(
+            net_edge=edge.net_edge,
+            ask_price=edge.ask_price,
+            balance=self.current_balance,
+            kelly_fraction=getattr(_cfg, 'MC_KELLY_FRACTION', 0.25),
+            ask_depth_shares=book.best_ask_depth,
+        )
+        if sizing.size_usd < 1.50 or sizing.size_shares < 1.0:
+            return False
+        if self.current_balance < sizing.size_usd:
+            return False
+
+        entry_price = edge.ask_price
+        shares = sizing.size_shares
+        entry_cost = sizing.size_usd
+
+        target_price = min(entry_price + 0.03, 0.99)
+        stop_price = max(entry_price - 0.02, 0.01)
+
+        self.current_balance -= entry_cost
+        self._open_position(
+            market_id=market_id,
+            question=f"mc_strat {question[:40]}",
+            side="buy",
+            entry_price=entry_price,
+            shares=shares,
+            now=now,
+            category="crypto",
+            entry_fee=0.0,
+        )
+        pos = self._positions.get(market_id)
+        if pos is not None:
+            pos.target_price = target_price
+            pos.stop_loss_price = stop_price
+            pos.max_hold_time = now + 1800.0
+            pos.peak_price = entry_price
+            pos.trailing_armed = False
+
+        ct = ClosedTrade(
+            market_id=market_id,
+            question=f"mc_strat {question[:40]}",
+            side="buy",
+            entry_price=entry_price,
+            exit_price=target_price,
+            shares=shares,
+            entry_fee=0.0,
+            exit_fee=0.0,
+            realized_pnl=(target_price - entry_price) * shares,
+            balance_after=self.current_balance,
+            status="PENDING",
+            opened_at=now,
+            closed_at=now,
+            exit_reason="monte_carlo_entry",
         )
         self._closed_trades.append(ct)
         self._append_trades_ledger(ct)

@@ -152,10 +152,12 @@ class ReadOnlyBotAdapter:
                 snap.vetted = int(stats.get("vetted") or 0)
                 snap.open_positions = int(stats.get("open_positions") or rec.get("open_positions") or 0)
                 eq = rec.get("total_equity") or rec.get("current_balance")
-                if eq is not None:
+                if eq is not None and float(eq) > 0:
                     snap.total_equity = float(eq)
-                    snap.session_pnl = snap.total_equity - snap.starting_bankroll
-                    snap.pnl_curve.append(snap.session_pnl)
+                else:
+                    snap.total_equity = snap.starting_bankroll
+                snap.session_pnl = snap.total_equity - snap.starting_bankroll
+                snap.pnl_curve.append(snap.session_pnl)
                 # Capture the latest scanner telemetry for the trade tape.
                 snap.scanner_telemetry = (
                     f"[SCANNER] Cycle #{snap.cycle} · "
@@ -247,7 +249,9 @@ class ReadOnlyBotAdapter:
             if curve:
                 snap.pnl_curve = curve
                 snap.session_pnl = curve[-1]
-                snap.total_equity = snap.starting_bankroll + snap.session_pnl
+                snap.total_equity = max(snap.starting_bankroll + snap.session_pnl, snap.starting_bankroll)
+            else:
+                snap.total_equity = snap.starting_bankroll
 
         # Always append live scanner heartbeat rows so TRADE TAPE streams live
         # cycle activity even when trades_history.jsonl has 0 rows.

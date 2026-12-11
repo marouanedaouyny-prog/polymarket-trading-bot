@@ -419,6 +419,30 @@ class Config:
     Default: true. Set via POLYMARKET_VERIFY_SSL env var (true/false).
     """
 
+    # ==================================================================
+    # Monte Carlo — fair probability estimation for crypto threshold markets
+    # ==================================================================
+    MC_SIMS: int = int(os.getenv('MC_SIMS', '10000'))
+    """Number of Monte Carlo simulation paths per evaluation (default: 10,000)."""
+
+    MC_MIN_EDGE: float = float(os.getenv('MC_MIN_EDGE', '0.04'))
+    """Minimum net edge (probability gap) required to trigger a Monte Carlo trade signal."""
+
+    MC_KELLY_FRACTION: float = float(os.getenv('MC_KELLY_FRACTION', '0.25'))
+    """Fractional Kelly multiplier for position sizing (0.25 = quarter-Kelly)."""
+
+    MC_DRY_RUN: bool = os.getenv('MC_DRY_RUN', 'true').lower() in ('true', '1', 'yes')
+    """When true, log simulated probabilities/edges/sizes without placing real trades."""
+
+    MC_CI_LEVEL: float = float(os.getenv('MC_CI_LEVEL', '0.95'))
+    """Confidence interval level for fair probability estimates (e.g., 0.95 = 95% CI)."""
+
+    MC_MAX_RUNTIME_MS: int = int(os.getenv('MC_MAX_RUNTIME_MS', '500'))
+    """Maximum allowed runtime per Monte Carlo evaluation (ms). Falls back to HOLD if exceeded."""
+
+    MC_ENABLE_STRATEGY: bool = os.getenv('MC_ENABLE_STRATEGY', 'true').lower() in ('true', '1', 'yes')
+    """Whether to register the Monte Carlo strategy in the trading signal pipeline."""
+
 
 # ============================================================================
 # Exported config instance

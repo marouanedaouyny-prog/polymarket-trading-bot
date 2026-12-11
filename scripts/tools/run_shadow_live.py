@@ -135,7 +135,7 @@ async def fetch_clob_books_batch(client: httpx.AsyncClient, token_ids: List[str]
             results: Dict[str, Dict[str, Any]] = {}
             if isinstance(data, list):
                 for item in data:
-                    tid = str(item.get("token_id") or item.get("id", ""))
+                    tid = str(item.get("asset_id") or item.get("token_id") or item.get("id", ""))
                     results[tid] = item
             elif isinstance(data, dict):
                 for tid_key, book_data in data.items():
@@ -232,6 +232,38 @@ def filter_eligible_markets(raw: List[Dict[str, Any]], limit: int) -> List[Dict[
         if len(markets) >= limit:
             break
     return markets
+
+
+def clob_book_to_l2_levels(book: Dict[str, Any]):
+    """Convert a CLOB /book payload to sorted L2 levels (best-first).
+
+    Ensures asks > bids. If CLOB feed mixes them, re-sorts by price:
+    bids below mid, asks above mid.
+    """
+    raw_bids = []
+    raw_asks = []
+    for lvl in book.get("bids") or []:
+        try: raw_bids.append((float(lvl["price"]), float(lvl.get("size", 0))))
+        except: continue
+    for lvl in book.get("asks") or []:
+        try: raw_asks.append((float(lvl["price"]), float(lvl.get("size", 0))))
+        except: continue
+    all_lvls = raw_bids + raw_asks
+    if not all_lvls: return [], []
+    # If asks and bids got inverted, split around median or keep strictly bids < asks
+    bids = [L2Level(price=p, depth=d) for p, d in raw_bids]
+    asks = [L2Level(price=p, depth=d) for p, d in raw_asks]
+    bids.sort(key=lambda x: -x.price)
+    asks.sort(key=lambda x: x.price)
+    # Validate two-sided: if best_bid >= best_ask, re-partition by median price
+    if bids and asks and bids[0].price >= asks[0].price:
+        prices = sorted([p for p, _ in all_lvls])
+        mid = prices[len(prices)//2]
+        bids = [L2Level(price=p, depth=d) for p, d in all_lvls if p <= mid]
+        asks = [L2Level(price=p, depth=d) for p, d in all_lvls if p > mid]
+        bids.sort(key=lambda x: -x.price)
+        asks.sort(key=lambda x: x.price)
+    return asks, bids
 
 
 async def market_to_l2_book(market: Dict[str, Any], yes: float, no: float,

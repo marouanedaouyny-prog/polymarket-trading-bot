@@ -38,6 +38,7 @@ class MarketSnapshot:
     current_price: float
     days_left: int
     question: str = ""
+    metadata: dict = field(default_factory=dict)  # optional: yes_token_id, strike, etc.
 
 
 @dataclass
@@ -568,6 +569,171 @@ class OnChainAnalysisStrategy(BaseStrategy):
 
 
 # ---------------------------------------------------------------------------
+# Strategy 7 — Monte Carlo (GBM fair-value estimation)
+# ---------------------------------------------------------------------------
+
+class MonteCarloStrategy(BaseStrategy):
+    """
+    Estimates the fair probability of a binary crypto price-threshold
+    outcome via Geometric Brownian Motion Monte Carlo, then compares it
+    against the market price after fees/slippage.
+
+    Pipeline: snapshot → GBM simulation → edge filter → Kelly sizing.
+    Fires BUY (YES) when fair_prob clears the ask with edge, SELL (against
+    YES / for NO) when the NO side clears. Respects MC_DRY_RUN config:
+    when true it logs the hypothetical trade but returns HOLD.
+    """
+
+    name = "monte_carlo"
+
+    def __init__(
+        self,
+        n_sims: int = 10_000,
+        min_edge: float = 0.04,
+        kelly_fraction: float = 0.25,
+        category: str = "crypto",
+        balance: float = 100.0,
+        yes_token_id: str = None,
+    ):
+        self.n_sims = n_sims
+        self.min_edge = min_edge
+        self.kelly_fraction = kelly_fraction
+        self.category = category
+        self.balance = balance
+        self.yes_token_id = yes_token_id
+
+    def generate_signal(self, snapshot: MarketSnapshot) -> Signal:
+        import logging
+
+        logger = logging.getLogger(__name__)
+        prices = snapshot.prices
+        if len(prices) < 3 or snapshot.days_left <= 0:
+            return self._hold(snapshot, "monte carlo: insufficient history or expired")
+
+        try:
+            from src.monte_carlo import MonteCarloEngine, EdgeFilter, OrderBook
+            from src.monte_carlo.sizing import size_position
+            from src.utils.config import config as _cfg
+        except ImportError as e:
+            return self._hold(snapshot, f"monte carlo unavailable: {e}")
+
+        engine = MonteCarloEngine()
+        volatility = engine.estimate_volatility(prices)
+        spot = snapshot.current_price
+
+        # --- Strike extraction (Phase 7): parse threshold from the market
+        # question; never guess. No parseable strike → HOLD. ---
+        from src.monte_carlo.market import extract_strike
+
+        strike = extract_strike(snapshot.question or "")
+        if strike is None:
+            return self._hold(
+                snapshot,
+                "monte carlo: no parseable strike in question (expected 'above $X')",
+            )
+
+        mc = engine.simulate_gbm(
+            current_price=spot,
+            strike=strike,
+            time_to_expiry=float(snapshot.days_left),
+            volatility=volatility,
+            n_sims=self.n_sims,
+        )
+
+        if mc.runtime_ms > _cfg.MC_MAX_RUNTIME_MS:
+            return self._hold(
+                snapshot,
+                f"monte carlo timeout: {mc.runtime_ms:.0f}ms > {_cfg.MC_MAX_RUNTIME_MS}ms",
+            )
+
+        # --- Real L2 book (Phase 7): fetch from CLOB when the caller has
+        # supplied a YES token id via snapshot.metadata or strategy init.
+        # No token / fetch failure → HOLD (never trade on a proxied book). ---
+        token_id = None
+        if isinstance(getattr(snapshot, "metadata", None), dict):
+            token_id = snapshot.metadata.get("yes_token_id") or snapshot.metadata.get("token_id")
+        if not token_id:
+            token_id = getattr(self, "yes_token_id", None)
+
+        if token_id:
+            from src.monte_carlo.market import fetch_orderbook
+
+            book = fetch_orderbook(str(token_id))
+            if book is None:
+                return self._hold(snapshot, "monte carlo: L2 book unavailable (fetch failed)")
+        else:
+            # No token known — cannot price the trade against a real book.
+            return self._hold(
+                snapshot,
+                "monte carlo: no YES token id available for L2 book fetch",
+            )
+
+        ef = EdgeFilter(min_edge=self.min_edge)
+        edge = ef.compute_edge(mc, book, category=self.category)
+
+        if not edge.passes:
+            logger.info(
+                "MC %s fair=%.3f ci=(%.3f,%.3f) net=%.4f | %s",
+                snapshot.market_id, mc.fair_prob, mc.ci_low, mc.ci_high,
+                edge.net_edge, edge.reason,
+            )
+            return self._hold(snapshot, f"monte carlo: {edge.reason}")
+
+        sizing = size_position(
+            net_edge=edge.net_edge,
+            ask_price=edge.ask_price,
+            balance=self.balance,
+            kelly_fraction=self.kelly_fraction,
+            ask_depth_shares=book.ask_size if edge.side == "YES" else book.bid_size,
+        )
+
+        dry_run = getattr(_cfg, "MC_DRY_RUN", False)
+        action = Action.BUY if edge.side == "YES" else Action.SELL
+        confidence = min(0.5 + edge.net_edge * 2.0, 0.95)
+        reason = (
+            f"MC fair={mc.fair_prob:.3f} ci=({mc.ci_low:.3f},{mc.ci_high:.3f}) "
+            f"net_edge={edge.net_edge:.4f} size={sizing.size_shares:.1f}sh/${sizing.size_usd:.2f}"
+            + (" [DRY_RUN]" if dry_run else "")
+        )
+        logger.info("MC %s %s", snapshot.market_id, reason)
+
+        if dry_run or sizing.size_shares <= 0:
+            return Signal(
+                action=Action.HOLD,
+                confidence=round(confidence, 3),
+                reason=reason,
+                market_id=snapshot.market_id,
+                price=snapshot.current_price,
+                metadata={
+                    "fair_prob": mc.fair_prob,
+                    "ci_low": mc.ci_low, "ci_high": mc.ci_high,
+                    "net_edge": edge.net_edge,
+                    "size_shares": sizing.size_shares,
+                    "size_usd": sizing.size_usd,
+                    "dry_run": dry_run,
+                },
+            )
+
+        return Signal(
+            action=action,
+            confidence=round(confidence, 3),
+            reason=reason,
+            market_id=snapshot.market_id,
+            price=edge.ask_price,
+            metadata={
+                "fair_prob": mc.fair_prob,
+                "ci_low": mc.ci_low, "ci_high": mc.ci_high,
+                "net_edge": edge.net_edge,
+                "size_shares": sizing.size_shares,
+                "size_usd": sizing.size_usd,
+                "runtime_ms": mc.runtime_ms,
+                "volatility": volatility,
+                "capped_by": sizing.capped_by,
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
 # Strategy Registration
 # ---------------------------------------------------------------------------
 
@@ -579,6 +745,23 @@ STRATEGIES: list[BaseStrategy] = [
     NewsSentimentStrategy(),
     OnChainAnalysisStrategy(),
 ]
+
+# Monte Carlo strategy is opt-in via MC_ENABLE_STRATEGY (default on).
+# Import is lazy/guarded so a missing numpy or module never breaks the
+# rest of the pipeline.
+try:
+    from src.utils.config import config as _mc_cfg
+
+    if getattr(_mc_cfg, "MC_ENABLE_STRATEGY", True):
+        STRATEGIES.append(
+            MonteCarloStrategy(
+                n_sims=getattr(_mc_cfg, "MC_SIMS", 10_000),
+                min_edge=getattr(_mc_cfg, "MC_MIN_EDGE", 0.04),
+                kelly_fraction=getattr(_mc_cfg, "MC_KELLY_FRACTION", 0.25),
+            )
+        )
+except Exception:
+    pass
 
 
 def evaluate_all(snapshot: MarketSnapshot) -> Optional[Signal]:
