@@ -444,8 +444,8 @@ class PolymarketCommandCenter(App[None]):
             )
 
         self.query_one("#surface-axis-bar", Static).update(
-            f"[#22d3ee bold]BANKROLL[/] $20.00   "
-            f"[#22c55e bold]EQUITY[/] {'' if s.session_pnl >= 0 else '-'} ${abs(s.session_pnl):,.2f}   "
+            f"[#22d3ee bold]BANKROLL[/] ${s.starting_bankroll:.2f}   "
+            f"[#22c55e bold]EQUITY[/] ${s.total_equity:,.2f}   "
             f"[#7d8594]CYCLE[/] #{s.cycle} ({s.elapsed_ms:.0f}ms)   "
             f"[#7d8594]FETCHED[/] {s.fetched}   [#7d8594]VETTED[/] {s.vetted}   "
             f"[#7d8594]OPEN[/] {s.open_positions}   │   "
@@ -940,7 +940,7 @@ def main() -> None:
     parser.add_argument("--engine", action="store_true", help="Spawn run_shadow_live.py in background (default)")
     parser.add_argument("--no-anim", action="store_true", help="Disable 3D/motion animations")
     parser.add_argument("--replay", type=str, default=None, help="Replay SQLite/JSONL session ID")
-    parser.add_argument("--bankroll", type=float, default=20.0, help="Starting virtual bankroll ($)")
+    parser.add_argument("--bankroll", "--starting-bankroll", dest="bankroll", type=float, default=20.0, help="Starting virtual bankroll ($)")
     parser.add_argument("--interval", type=float, default=5.0, help="Seconds between shadow cycles")
     parser.add_argument("--market-limit", type=int, default=150, help="Markets fetched per shadow cycle")
     args = parser.parse_args()

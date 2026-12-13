@@ -7,13 +7,17 @@ remains fail-closed (untouched).
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
 
 from ui.app import PolymarketCommandCenter
 from ui.render.glyphs import AGENT_NAMES, get_glyph_frame
 from ui.render.surface import PnLSurfaceRenderer
+from textual.widgets import Static
 
 
 def test_readiness_gate_untouched_fail_closed() -> None:
@@ -116,3 +120,49 @@ async def test_command_center_actions_no_error() -> None:
         app.action_toggle_replay()
         assert app.replay_mode is True
         app.action_quit_clean()
+
+
+@pytest.mark.asyncio
+async def test_headless_mount_poll_and_arena() -> None:
+    app = PolymarketCommandCenter(demo=True, no_anim=True, bankroll=40.0)
+    async with app.run_test() as pilot:
+        app._render_all()
+        app._render_tape()
+        app._on_data_poll()
+        report = app._run_arena_benchmark()
+        assert isinstance(report, str) and "STRATEGY ARENA BENCHMARK" in report
+        axis_bar = app.query_one("#surface-axis-bar", Static)
+        text = str(axis_bar.render())
+        assert f"${app.snapshot.starting_bankroll:.2f}" in text
+
+
+def test_broncos_vs_jets_trust_score() -> None:
+    from src.execution.shadow_runner import ShadowRunner
+    from src.strategies.structural_scanners import L2Book, L2Level
+    runner = ShadowRunner(starting_balance=40.0)
+    book = L2Book(
+        outcome_id="7442364",
+        asks=[L2Level(price=0.62, depth=1000.0)],
+        bids=[L2Level(price=0.38, depth=1000.0)]
+    )
+    score = runner.compute_market_trust_score(
+        market_id="7442364",
+        question="Broncos vs. Jets",
+        book=book,
+        spread=0.26,
+        hours_to_close=72.0,
+        liquidity=1579424.73,
+        volume=77587.67,
+    )
+    assert score >= 0.40
+    allowed, reason = runner.check_pre_trade_risk_gates(
+        market_id="7442364",
+        intended_shares=5.0,
+        entry_price=0.62,
+        liquidity=1579424.73,
+        market_trust_score=score,
+        category="other",
+    )
+    assert allowed is True
+
+

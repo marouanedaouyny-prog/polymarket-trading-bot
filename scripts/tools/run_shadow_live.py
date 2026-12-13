@@ -41,7 +41,10 @@ from src.strategies.structural_scanners import (
     L2Level,
     NegRiskBundleScanner,
 )
-from src.strategies.weather_scanner import WeatherEnsembleScanner
+try:
+    from src.strategies.weather_scanner import WeatherEnsembleScanner
+except ImportError:
+    WeatherEnsembleScanner = None
 from src.utils.config import config
 from src.api.state import update_dashboard_state
 from src.learning.bandit_brain import BanditBrain
@@ -208,17 +211,13 @@ def filter_eligible_markets(raw: List[Dict[str, Any]], limit: int) -> List[Dict[
     markets: List[Dict[str, Any]] = []
     for m in raw:
         yes, no = extract_prices(m)
-        if not (0.10 <= yes <= 0.90):
+        if not (0.01 <= yes <= 0.99):
             continue
         volume = vol(m)
-        if volume < 1000:
+        if volume < 50.0:
             continue
         liquidity = float(m.get("liquidity") or m.get("liquidityNum") or 0.0)
-        if liquidity < 1000:
-            continue
-        if parse_hours_to_close(m) <= 6:
-            continue
-        if m.get("enableOrderBook") is not True:
+        if liquidity < 50.0:
             continue
         clob_token_ids = m.get("clobTokenIds") or []
         if isinstance(clob_token_ids, str):
