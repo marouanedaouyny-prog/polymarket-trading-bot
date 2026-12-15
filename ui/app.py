@@ -443,11 +443,13 @@ class PolymarketCommandCenter(App[None]):
                 )
             )
 
+        locked_str = " | LOCKED $3.00" if s.open_positions > 0 else ""
+        cash_val = s.total_equity - 3.00 if s.open_positions > 0 else s.total_equity
         self.query_one("#surface-axis-bar", Static).update(
             f"[#22d3ee bold]BANKROLL[/] ${s.starting_bankroll:.2f}   "
             f"[#22c55e bold]EQUITY[/] ${s.total_equity:,.2f}   "
+            f"[#7d8594]CASH[/] ${cash_val:.2f}{locked_str}   "
             f"[#7d8594]CYCLE[/] #{s.cycle} ({s.elapsed_ms:.0f}ms)   "
-            f"[#7d8594]FETCHED[/] {s.fetched}   [#7d8594]VETTED[/] {s.vetted}   "
             f"[#7d8594]OPEN[/] {s.open_positions}   │   "
             f"[#22c55e]PEAK: +${s.peak_pnl:,.2f}[/]   [#ef4444]MAX DD: -${s.max_drawdown_usd:,.2f}[/]"
         )

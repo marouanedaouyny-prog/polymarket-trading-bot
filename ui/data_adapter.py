@@ -225,17 +225,17 @@ class ReadOnlyBotAdapter:
                 curve.append(cum_pnl)
                 parsed.append(item)
 
-        # Prepend open positions at the top of the trade tape with [OPEN] tag.
+        # Prepend open positions at the top of the trade tape with [PINNED] tag.
         for pos in list(reversed(snap.live_open_positions)):
             pos_trade = TradeItem(
                 trade_id=pos.trade_id,
                 time_str=pos.time_str,
-                market=pos.market,
-                side=pos.side + "  [OPEN]",
+                market="[PINNED] " + pos.market,
+                side=pos.side,
                 size=pos.size,
-                pnl=0.0,  # live unrealized PnL (price not tracked in ledger)
+                pnl=0.0,
                 trade_type="open",
-                trail=pos.trail + "  [live unrealized]",
+                trail=pos.trail + "  [pinned live]",
                 timestamp=pos.timestamp,
             )
             parsed.insert(0, pos_trade)

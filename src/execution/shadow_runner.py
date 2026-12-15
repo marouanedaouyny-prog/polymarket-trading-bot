@@ -39,7 +39,8 @@ GTD_TTL_SECONDS = 300.0
 MAX_RESTING = 4
 
 # Max concurrent open positions (prevents locking excessive capital).
-MAX_OPEN_POSITIONS = 2
+MAX_OPEN_POSITIONS = 1
+STAKE_USD = 3.00
 # Max total USD deployed across all open positions at once.
 MAX_DEPLOYED_USD = 10.00
 
@@ -177,6 +178,10 @@ class ShadowRunner:
         self._shadow_pnl = 0.0
         self._mid_pnl = 0.0
         self.current_balance = float(starting_balance)
+        self.trades_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.trades_ledger_path.exists():
+            with open(self.trades_ledger_path, "a", encoding="utf-8"):
+                pass
         self._trade_id_counter = 0
         self.system_halted = False
         self.timeout_freeze = False  # freeze stop-loss exits on timeout
@@ -398,6 +403,25 @@ class ShadowRunner:
             category=category,
             entry_fee=entry_fee,
         )
+        # Immediately write & flush OPEN record to trades_history.jsonl
+        self.trades_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        open_rec = {
+            "event": "OPEN",
+            "status": "OPEN",
+            "pinned": True,
+            "token_id": market_id,
+            "question": question,
+            "side": side,
+            "entry_ask": entry_price,
+            "live_bid": entry_price,
+            "stake": STAKE_USD,
+            "shares": shares,
+            "unrealized_pnl": 0.0,
+            "timestamp": now,
+        }
+        with open(self.trades_ledger_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(open_rec) + "\n")
+            f.flush()
 
     def _place_exit_quote(
         self,
@@ -937,7 +961,7 @@ class ShadowRunner:
 
             if can_buy_side0 or can_buy_side1:
                 entry_price = chosen_price
-                stake_usd = 3.25
+                stake_usd = 3.00
                 shares = round(stake_usd / entry_price, 2)
                 shares = max(MIN_SHARES, shares)
                 entry_cost = entry_price * shares
