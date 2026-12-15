@@ -17,6 +17,13 @@
   - Two-domain architecture: crypto (fast CLOB) vs. YES/NO (slow LLM/agents)
   - TUI shows entry ask → live bid, % change, and $ P&L with red (#ef4444) for losses / BELOW / negative P&L and green (#22c55e) for wins / ABOVE / positive P&L
 
+## Trading Rules & Boundaries (Polymarket International, post-Nov 20, 2026)
+
+- Order minimums: **$1.00** market orders; **5 shares** limit orders; **$0.00–$1.00** CLOB price bounds.
+- Bid-ask spread impact on entry and mark-to-market must be accounted for in every simulation.
+- Fees & rebates: **$0.00 maker fee**, **$200,000** 30-day maker-weighted volume rebate threshold, **$0.00** fee on $1.00 redemptions, taker fee formula `fee = C * feeRate * p * (1 - p)` — rates: `0.00` Geopolitics; `0.01` standard Crypto, non-election Politics, Economics, Culture, Weather, Mentions; `0.05` BTC 5m/15m up/down, Sports, Elections, Finance, Tech, Combos, Other.
+- Jurisdiction, platform terms, API rate limits, market-specific rules, and slippage awareness apply across shadow/paper simulations and any future agent/live planning.
+
 ## Next Roadmap Steps
 1. **Win-rate optimization on crypto training data** (complete after `data/shadow/crypto_training.jsonl` is populated)
 2. **Isolated LLM/agents for YES/NO markets** (separate research pipeline)

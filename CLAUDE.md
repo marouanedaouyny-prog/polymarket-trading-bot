@@ -12,6 +12,9 @@ This repo runs a **fail-closed paper/shadow trading simulation** for Polymarket 
 - Exact accounting of `cash / locked / equity / realized P&L / unrealized P&L`.
 - `MAX_OPEN_POSITIONS = 1` (one position at a time so capital isn't locked); `MAX_DEPLOYED_USD = 10.00`.
 - Runtime artifacts live under `data/shadow/` (`shadow_ledger.jsonl`, `trades_history.jsonl`, `crypto_training.jsonl`); these are generated runtime artifacts — **do not commit them**.
+- **Order minimums**: $1.00 minimum for market orders, 5 shares minimum for limit orders, $0.00–$1.00 CLOB price bounds, bid-ask spread impact on entry/mark-to-market.
+- **Fees & rebates (post-Nov 20, 2026 schedule, Polymarket International)**: $0.00 maker fee, $200,000 30-day maker-weighted volume rebate threshold, $0.00 fee on $1.00 redemptions, taker fee `fee = C * feeRate * p * (1 - p)` (`0.00` Geopolitics; `0.01` standard Crypto, non-election Politics, Economics, Culture, Weather, Mentions; `0.05` BTC 5m/15m up/down, Sports, Elections, Finance, Tech, Combos, Other).
+- **Jurisdiction, platform terms, API rate limits, market-specific rules, slippage**: respect jurisdiction/terms constraints, CLOB/Gamma rate limits, and market-specific rules in any future agent/live planning; model spread-driven slippage on entry and mark-to-market.
 
 ### Safety invariants (fail-closed)
 
