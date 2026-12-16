@@ -5,16 +5,19 @@
   every save, consolidation and idle reorg; add a fact with `/cc-mem add <category> "<content>"` or `/save-memories`.
 -->
 
-*Updated: 2026-11-12 17:27*  |  Sessions: 2  |  Memories: 0  |  Topics: 0
+*Updated: 2026-12-16 10:22*  |  Sessions: 11  |  Memories: 0  |  Topics: 0
 
 ## Project Vocabulary
 
-`API`, `market_id`, `mcp_chrome`, `PASS`, `win_rate`, `CLAUDE`, `MUST`, `HTML`, `MCP`, `risk_manager`, `status_code`, `USED`, `win_prob`, `daily_pnl`, `README`, `yes_price`, `LLM`, `JSON`, `PROACTIVELY`, `order_id`, `main.py`, `agent_trading_system`, `agent_trading_system.py`, `open_positions`, `GET`
+`market_id`, `LIVE`, `run_shadow_live`, `SHADOW`, `run_shadow_live.py`, `PASSED`, `best_bid`, `best_ask`, `API`, `entry_price`, `shadow_runner`, `test_monte_carlo`, `test_monte_carlo.py`, `app.py`, `shadow_runner.py`, `current_balance`, `OPEN`, `CLOB`, `clob_token_ids`, `yes_token_id`, `VETTED`, `order_id`, `market_trust_score`, `shadow_ledger`, `test_ui_smoke`
 
 ## Recent Archives
 
-- `.ccm/sessions/2026/11/session_20261112_161827_107.md`
-- `.ccm/sessions/2026/11/session_20261112_154934_931.md`
+- `.ccm/sessions/2026/12/session_20261216_101629_981.md`
+- `.ccm/sessions/2026/12/session_20261215_162438_929.md`
+- `.ccm/sessions/2026/12/session_20261214_163559_710.md`
+- `.ccm/sessions/2026/12/session_20261213_172341_662.md`
+- `.ccm/sessions/2026/12/session_20261213_161126_869.md`
 
 ---
 *Anti-patch contract: see `docs/CONTRACTS.md#anti-patch-contract` · `/cc-mem stats` · `/cc-mem consolidate`*

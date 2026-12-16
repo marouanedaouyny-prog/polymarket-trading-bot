@@ -14,6 +14,7 @@ import pytest
 from ui.app import PolymarketCommandCenter
 from ui.render.glyphs import AGENT_NAMES, get_glyph_frame
 from ui.render.surface import PnLSurfaceRenderer
+from textual.widgets import Static
 
 
 def test_readiness_gate_untouched_fail_closed() -> None:
@@ -116,3 +117,18 @@ async def test_command_center_actions_no_error() -> None:
         app.action_toggle_replay()
         assert app.replay_mode is True
         app.action_quit_clean()
+
+
+@pytest.mark.asyncio
+async def test_headless_mount_poll_and_arena() -> None:
+    app = PolymarketCommandCenter(demo=True, no_anim=True, bankroll=40.0)
+    async with app.run_test() as pilot:
+        app._render_all()
+        app._render_tape()
+        app._on_data_poll()
+        report = app._run_arena_benchmark()
+        assert isinstance(report, str) and "STRATEGY ARENA BENCHMARK" in report
+        axis_bar = app.query_one("#surface-axis-bar", Static)
+        text = str(axis_bar.render())
+        assert f"${app.snapshot.starting_bankroll:.2f}" in text
+

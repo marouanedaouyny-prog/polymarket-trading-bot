@@ -1,17 +1,22 @@
 # PROGRESS — polymarket
 
-*Generated: 2026-11-12T17:30:49* · via stop · C:\Users\hp\Desktop\New folder\polymarket
+*Generated: 2026-12-16T10:22:25* · via stop · C:\Users\hp\Desktop\New folder\polymarket
 
 > SINGLE SOURCE OF TRUTH for session handoff. Always full-rewrite from SQLite
 > table `progress`. **Never append. Never patch by hand.**
 
 ## 0. Session
 
-🟢 **Current session**: `#4e3d282b`  ·  started `2026-11-12 16:19`  ·  last write `2026-11-12 17:30`  ·  trigger `stop`
+🟢 **Current session**: `#694c29a1`  ·  started `2026-12-16 10:22`  ·  last write `2026-12-16 10:22`  ·  trigger `stop`
 
-> If your Claude session ID does NOT start with `4e3d282b`, this row was written by a different session — treat the §3 todos / §6 files as that session's work, not yours.
+> If your Claude session ID does NOT start with `694c29a1`, this row was written by a different session — treat the §3 todos / §6 files as that session's work, not yours.
 
-*(no prior compacted sessions yet)*
+**Prior sessions** (most recent first):
+
+- `#f08ec328`  ·  ended `2026-12-15 16:24`  ·  1210 msgs  ·  C:\Users\hp\Desktop\New folder\polymarket\src\api\web\templates\dashboard.html, C:\Users\hp\Deskt...
+- `#fae9aaec`  ·  ended `2026-12-14 16:35`  ·  1255 msgs  ·  C:\Users\hp\Desktop\New folder\polymarket\src\api\web\templates\dashboard.html, C:\Users\hp\Deskt...
+- `#7efe99d2`  ·  ended `2026-12-13 17:23`  ·  4586 msgs  ·  C:\Users\hp\Desktop\New folder\polymarket\src\api\web\templates\dashboard.html, C:\Users\hp\Deskt...
+- `#0f94cb8c`  ·  ended `2026-12-13 01:57`  ·  4915 msgs  ·  C:\Users\hp\Desktop\New folder\polymarket\src\api\web\templates\dashboard.html, C:\Users\hp\Deskt...
 
 ## 1. Current Request
 
@@ -28,7 +33,9 @@ Create a summary to help the next session quickly understand the context.
 \## Conversation log
 ...(前略)
 
-ml` already exists (read above) — a basic dark
+utput, NOT a message from t
+
+**Claude:** Subag
 
 ## 2. Status
 
@@ -51,22 +58,22 @@ ml` already exists (read above) — a basic dark
 ## 6. Files Touched This Session
 
 **edit**:
-  - `C:\Users\hp\Desktop\New folder\polymarket\.opencode\runs\20261112-pro-dashboard-ui\16_verify.log`
-  - `C:\Users\hp\Desktop\New folder\polymarket\src\api\web\templates\dashboard.html`
+  - `C:\Users\hp\Desktop\New folder\polymarket\.claude\worktrees\shadow-live-upgrade\gemini.md`
+  - `C:\Users\hp\Desktop\New folder\polymarket\.claude\worktrees\shadow-live-upgrade\temp\inventory_scripts_tests.md`
+  - `C:\Users\hp\Desktop\New folder\polymarket\.claude\worktrees\shadow-live-upgrade\temp\inventory_src_support.md`
+  - `C:\Users\hp\Desktop\New folder\polymarket\.claude\worktrees\shadow-live-upgrade\temp\inventory_config_docs.md`
 
 **read**:
-  - `C:\Users\hp\Desktop\New folder\polymarket\goal\Claude Polymarket $223K Trading Bot — Research Setup Guide _ @seb.ai.md`
-  - `C:\Users\hp\Desktop\New folder\polymarket\goal\SebAI-Grok-AI-Trading-Bot-Guide.md`
-  - `C:\Users\hp\Desktop\New folder\polymarket\src\execution\order_manager.py`
-  - `C:\Users\hp\Desktop\New folder\polymarket\src\risk\dynamic_risk.py`
-  - `C:\Users\hp\Desktop\New folder\polymarket\src\utils\config.py`
+  - `C:\Users\hp\.claude-omniroute\projects\C--Users-hp-Desktop-New-folder-polymarket--claude-worktrees-shadow-live-upgrade\694c29a1-09a6-4404-add1-7dec1ae453d8\tool-results\call_0_739152b5.txt`
+  - `C:\Users\hp\Desktop\New folder\polymarket\.claude\worktrees\shadow-live-upgrade\.mcp.json`
+  - `C:\Users\hp\Desktop\New folder\polymarket\.claude\worktrees\shadow-live-upgrade\.gitignore`
 
 ## 7. Pre-compact Transcript Pointer
 
 If you need raw conversation history before compaction, read:
 
 ```
-C:\Users\hp\.claude-omniroute\projects\C--Users-hp-Desktop-New-folder-polymarket\4e3d282b-23f2-47db-b850-f89f35cf9e1c.jsonl
+C:\Users\hp\.claude-omniroute\projects\C--Users-hp-Desktop-New-folder-polymarket--claude-worktrees-shadow-live-upgrade\694c29a1-09a6-4404-add1-7dec1ae453d8.jsonl
 ```
 
 This is a JSONL file: one message per line. Read with the Read tool.

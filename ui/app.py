@@ -183,7 +183,7 @@ class PolymarketCommandCenter(App[None]):
                 with Vertical(id="agent-rail"):
                     with Horizontal(classes="rail-header"):
                         yield Static("AGENTS // HIERARCHY", classes="rail-title")
-                        
+                        yield Button("PULSE", id="btn-pulse")
                     for idx, (name, _) in enumerate(AGENT_NAMES):
                         with Horizontal(
                             id=f"agent-card-{idx}",
@@ -198,7 +198,7 @@ class PolymarketCommandCenter(App[None]):
                 with Vertical(id="center-stage"):
                     with Horizontal(id="surface-topbar"):
                         yield Static("3D P&L SURFACE // TERRAIN  [#22d3ee]ORBIT: AUTO[/]", id="surface-title")
-                        
+                        yield Button("DROP TRADE", id="btn-drop-trade")
                         yield Button("▶ REPLAY", id="btn-replay")
                     yield Static("", id="ascii-surface-view")
                     yield Static("", id="surface-axis-bar")
@@ -206,7 +206,7 @@ class PolymarketCommandCenter(App[None]):
                 with Vertical(id="risk-rail"):
                     with Horizontal(classes="rail-header"):
                         yield Static("RISK // TELEMETRY", classes="rail-title")
-                        
+                        yield Button("TEST LIMIT", id="btn-risk-sim")
                     yield Static("", id="card-kelly", classes="risk-card")
                     yield Static("", id="card-drawdown", classes="risk-card")
                     yield Static("", id="card-streak", classes="risk-card")
@@ -443,11 +443,14 @@ class PolymarketCommandCenter(App[None]):
                 )
             )
 
+        locked_amt = s.open_positions * 3.00
+        locked_str = f" | LOCKED ${locked_amt:.2f}" if s.open_positions > 0 else ""
+        cash_val = max(0.0, s.starting_bankroll + s.session_pnl - locked_amt) if s.open_positions > 0 else max(0.0, s.starting_bankroll + s.session_pnl)
         self.query_one("#surface-axis-bar", Static).update(
-            f"[#22d3ee bold]BANKROLL[/] $20.00   "
+            f"[#22d3ee bold]BANKROLL[/] ${s.starting_bankroll:.2f}   "
             f"[#22c55e bold]EQUITY[/] ${s.total_equity:,.2f}   "
+            f"[#7d8594]CASH[/] ${cash_val:.2f}{locked_str}   "
             f"[#7d8594]CYCLE[/] #{s.cycle} ({s.elapsed_ms:.0f}ms)   "
-            f"[#7d8594]FETCHED[/] {s.fetched}   [#7d8594]VETTED[/] {s.vetted}   "
             f"[#7d8594]OPEN[/] {s.open_positions}   │   "
             f"[#22c55e]PEAK: +${s.peak_pnl:,.2f}[/]   [#ef4444]MAX DD: -${s.max_drawdown_usd:,.2f}[/]"
         )
@@ -493,24 +496,26 @@ class PolymarketCommandCenter(App[None]):
     def _render_tape(self) -> None:
         lv = self.query_one("#trade-tape-list", ListView)
         lv.clear()
-        for tr in self.snapshot.trades[:12]:
-            if tr.trade_type == "win":
-                col = "#22c55e"
-            elif tr.trade_type == "loss":
+        for tr in self.snapshot.trades[:14]:
+            m_upper = tr.market.upper()
+            s_upper = tr.side.upper()
+            if tr.trade_type == "scanner":
+                col = "#f59e0b"
+            elif tr.trade_type == "loss" or tr.pnl < -1e-6 or "BELOW" in s_upper or "LOSS" in m_upper:
                 col = "#ef4444"
+            elif tr.trade_type == "win" or tr.pnl > 1e-6 or "ABOVE" in s_upper or "WIN" in m_upper:
+                col = "#22c55e"
             elif tr.trade_type == "open":
                 col = "#22d3ee"
-            elif tr.trade_type == "scanner":
-                col = "#f59e0b"
             else:
                 col = "#9ca3af"
-            if tr.pnl > 0:
+            if tr.pnl > 1e-6:
                 sign = "+"
-            elif tr.pnl < 0:
+            elif tr.pnl < -1e-6:
                 sign = "-"
             else:
                 sign = ""
-            line = f"[#7d8594]{tr.time_str}[/]  {tr.market[:24]:<24}  {tr.side:<12}  [{col} bold]{sign}${abs(tr.pnl):.2f}[/]"
+            line = f"[#7d8594]{tr.time_str}[/]  [{col}]{tr.market[:26]:<26}[/]  [{col}]{tr.side:<22}[/]  [{col} bold]{sign}${abs(tr.pnl):.2f}[/]"
             lv.append(TradeListItem(line, tr))
 
     def on_resize(self) -> None:
@@ -524,11 +529,14 @@ class PolymarketCommandCenter(App[None]):
             self._request_mode_switch("LIVE" if self.snapshot.mode == "PAPER" else "PAPER")
         elif bid == "ws-status":
             self._toggle_ws()
-        
-        
+        elif bid == "btn-pulse":
+            self.run_worker(self._trigger_handoff_pulse())
+        elif bid == "btn-drop-trade":
+            self._simulate_trade_drop()
         elif bid == "btn-replay":
             self.action_toggle_replay()
-        
+        elif bid == "btn-risk-sim":
+            self._cycle_risk_sim()
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         if isinstance(event.item, TradeListItem):
@@ -937,7 +945,7 @@ def main() -> None:
     parser.add_argument("--engine", action="store_true", help="Spawn run_shadow_live.py in background (default)")
     parser.add_argument("--no-anim", action="store_true", help="Disable 3D/motion animations")
     parser.add_argument("--replay", type=str, default=None, help="Replay SQLite/JSONL session ID")
-    parser.add_argument("--bankroll", type=float, default=20.0, help="Starting virtual bankroll ($)")
+    parser.add_argument("--bankroll", "--starting-bankroll", dest="bankroll", type=float, default=20.0, help="Starting virtual bankroll ($)")
     parser.add_argument("--interval", type=float, default=5.0, help="Seconds between shadow cycles")
     parser.add_argument("--market-limit", type=int, default=150, help="Markets fetched per shadow cycle")
     args = parser.parse_args()

@@ -109,3 +109,11 @@ docs/reports/**/*.jpeg
 .openclaude/
 data/identity/
 
+
+data/shadow/*.jsonl
+data/shadow/brain_state.json
+.claude-flow/
+.omc/
+*.bak
+*.bak_v10
+gemini.md

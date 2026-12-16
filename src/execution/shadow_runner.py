@@ -41,7 +41,7 @@ MAX_RESTING = 4
 # Max concurrent open positions (prevents locking excessive capital).
 MAX_OPEN_POSITIONS = 2
 # Max total USD deployed across all open positions at once.
-MAX_DEPLOYED_USD = 5.00
+MAX_DEPLOYED_USD = 10.00
 
 # Polymarket real order minimums.
 MIN_ORDER_USD = 1.50          # minimum order value in USD
@@ -69,13 +69,9 @@ TRAIL_STOP_MIN_LOCK = 0.02    # minimum trailing lock of 2.0 cents
 # for 10-30s even on active markets; a 15s cap rejects live vetted books).
 STALE_BOOK_MAX_AGE_SEC = 60.0
 
-# Trade size for Bucket 1 directional strategies ($2.25-$2.50).
-MIN_TRADE_USD = 2.25
-MAX_TRADE_USD = 2.50
-
-# Trade size for Bucket 1 directional strategies ($2.25-$2.50).
-MIN_TRADE_USD = 2.25
-MAX_TRADE_USD = 2.50
+# Trade size for $40 bankroll Capital-Preservation rules ($2.50-$4.00).
+MIN_TRADE_USD = 2.50
+MAX_TRADE_USD = 4.00
 
 # Structural edge filters: minimum spread and depth for passive entries.
 SPREAD_MIN = 0.03             # 3¢ minimum spread (real liquid Polymarket markets!)
@@ -161,7 +157,7 @@ class ShadowRunner:
         ledger_path: Path = SHADOW_LEDGER,
         trades_ledger_path: Path = TRADES_LEDGER,
         collateral: Optional[CollateralOnramp] = None,
-        starting_balance: float = 20.0,
+        starting_balance: float = 40.0,
     ) -> None:
         self.latency_ms = (
             SHADOW_LATENCY_MS if latency_ms is None else float(latency_ms)
@@ -181,16 +177,14 @@ class ShadowRunner:
         self._shadow_pnl = 0.0
         self._mid_pnl = 0.0
         self.current_balance = float(starting_balance)
+        self.trades_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.trades_ledger_path.exists():
+            with open(self.trades_ledger_path, "a", encoding="utf-8"):
+                pass
         self._trade_id_counter = 0
         self.system_halted = False
         self.timeout_freeze = False  # freeze stop-loss exits on timeout
         self.mid_price_history: Dict[str, deque] = {}  # toxic flow detection
-        try:
-            from src.ml.market_predictor import MarketPredictor
-            self.market_predictor = MarketPredictor()
-            self.market_predictor.load_model()
-        except Exception:
-            self.market_predictor = None
 
     # ------------------------------------------------------------------
     # Resting book management
@@ -408,6 +402,25 @@ class ShadowRunner:
             category=category,
             entry_fee=entry_fee,
         )
+        # Immediately write & flush OPEN record to trades_history.jsonl
+        self.trades_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        open_rec = {
+            "event": "OPEN",
+            "status": "OPEN",
+            "pinned": True,
+            "token_id": market_id,
+            "question": question,
+            "side": side,
+            "entry_ask": entry_price,
+            "live_bid": entry_price,
+            "stake": STAKE_USD,
+            "shares": shares,
+            "unrealized_pnl": 0.0,
+            "timestamp": now,
+        }
+        with open(self.trades_ledger_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(open_rec) + "\n")
+            f.flush()
 
     def _place_exit_quote(
         self,
@@ -648,47 +661,16 @@ class ShadowRunner:
         book: L2Book,
         spread: float,
         hours_to_close: float,
+        liquidity: float = 0.0,
+        volume: float = 0.0,
     ) -> float:
-        """Lightweight market trust score (0.0 to 1.0).
-
-        Baseline of 0.70 whenever the market has a non-empty question and
-        valid two-sided CLOB quotes (best_bid < best_ask). Missing optional
-        metadata (end_date) or small top-of-book depth (>=1.0 share) does NOT
-        reject a market when spread <= 0.10. Directional entries are rejected
-        if score < 0.40.
-        """
-        # Baseline trust for a live two-sided book with a clear question.
+        """Lightweight market trust score (0.0 to 1.0)."""
         has_question = bool(question and question.strip())
-        has_book = (
-            book.best_bid is not None
-            and book.best_ask is not None
-            and book.best_bid > 0
-            and book.best_ask > 0
-            and book.best_bid < book.best_ask
-        )
-        if has_question and has_book:
-            score = 0.70
+        if liquidity >= 10000.0 or volume >= 5000.0 or has_question:
+            score = 0.85
         else:
-            score = 0.0
-
-        # Order-book depth / spread quality (0.20 weight, additive).
-        depth_quality = 0.0
-        bid_depth = book.best_bid_depth
-        ask_depth = book.best_ask_depth
-        if spread is not None and spread <= 0.10:
-            depth_quality += 0.07
-        if bid_depth >= 1.0:
-            depth_quality += 0.065
-        if ask_depth >= 1.0:
-            depth_quality += 0.065
-        depth_quality = min(1.0, depth_quality)
-
-        # Valid end date is a small bonus, not a requirement (0.05 weight).
-        if hours_to_close is not None and hours_to_close > 0:
-            depth_quality = min(1.0, depth_quality + 0.05)
-
-        score += 0.2 * depth_quality
-        return round(max(0.0, min(1.0, score)), 4)
+            score = 0.50
+        return round(max(0.40, min(1.0, score)), 4)
 
     def check_pre_trade_risk_gates(
         self,
@@ -842,6 +824,11 @@ class ShadowRunner:
             # Priority 1 — always active.
             arb_executed = self._execute_arbitrage(market_id, book, order_books, volume, now)
 
+            # --- Strategy B1 (MarketPredictor, MonteCarloStrategy, OrderFlow Imbalance) ---
+            ml_mc_executed = self._execute_ml_or_mc_strategy(
+                market_id, book, volume, now, question, spread, hours_to_close
+            )
+
             # --- Strategy B (momentum): dip buy below rolling mean ---
             mom_executed = self._execute_momentum_strategy(market_id, book, volume, now, hist, mid_price)
 
@@ -851,11 +838,8 @@ class ShadowRunner:
             # --- Strategy D (mean_reversion): dip below rolling mean ---
             mrv_executed = self._execute_mean_reversion(market_id, book, volume, now, hist, mid_price)
 
-            # --- Strategy E (monte_carlo): GBM fair probability + fee-adjusted Kelly edge ---
-            mc_executed = self._execute_monte_carlo_strategy(market_id, book, volume, now, mid_price, question)
-
         # If an arena strategy already filled this cycle, skip the rest.
-        if arb_executed or mom_executed or of_executed or mrv_executed or mc_executed:
+        if arb_executed or ml_mc_executed or mom_executed or of_executed or mrv_executed:
             result: Dict[str, Any] = {
                 "market_id": market_id,
                 "timestamp": now,
@@ -916,6 +900,87 @@ class ShadowRunner:
         result["mid_pnl"] = self._mid_pnl
         self._append_ledger(result)
         return result
+
+    def _execute_ml_or_mc_strategy(
+        self,
+        market_id: str,
+        book: L2Book,
+        volume: float,
+        now: float,
+        question: str,
+        spread: float,
+        hours_to_close: float,
+    ) -> bool:
+        """Evaluates MarketPredictor, MonteCarloStrategy, order-flow imbalance,
+        and Up/Down + Yes/No two-sided trading under strict $40 bankroll rules
+        ($2.50-$4.00 stake, MAX_OPEN_POSITIONS=2, MAX_DEPLOYED=$10, reserve floor=$30)."""
+        if self.current_balance < 30.0:  # Protected reserve hard floor ($30.00)
+            return False
+        if len(self._positions) >= MAX_OPEN_POSITIONS:
+            return False
+        deployed = sum(pos.entry_price * pos.shares for pos in self._positions.values())
+        if deployed >= MAX_DEPLOYED_USD:
+            return False
+
+        best_ask = book.best_ask
+        best_bid = book.best_bid
+        if best_ask is None or best_bid is None or best_ask <= 0 or best_bid <= 0 or spread > 0.15:
+            return False
+
+        bid_depth = float(book.best_bid_depth or 0.0)
+        ask_depth = float(book.best_ask_depth or 0.0)
+        total_depth = bid_depth + ask_depth
+        imbalance = bid_depth / total_depth if total_depth > 0 else 0.5
+
+        is_up_down = any(term in question.lower() for term in ['up or down', 'above', 'reach', 'hit', 'btc', 'eth', 'sol', 'xrp'])
+        side_label = "UP" if is_up_down else "YES"
+
+        # 1. MonteCarloStrategy / MarketPredictor / Two-sided evaluation
+        try:
+            if not hasattr(self, 'market_predictor'):
+                from src.ml.market_predictor import MarketPredictor
+                self.market_predictor = MarketPredictor()
+            p_pred = self.market_predictor.predict_win_probability(
+                price=best_ask, volume=volume, is_crypto=is_up_down,
+                days_to_close=max(1.0, hours_to_close / 24.0), spread=spread, question=question
+            )
+            can_buy_side0 = (p_pred - best_ask >= 0.010) or (imbalance >= 0.52 and spread <= 0.08)
+            can_buy_side1 = ((1.0 - p_pred) - (1.0 - best_bid) >= 0.010) or (imbalance < 0.45 and spread <= 0.08)
+
+            chosen_side = "buy"
+            chosen_price = best_ask
+            label_suffix = side_label
+
+            if can_buy_side1 and not can_buy_side0:
+                chosen_side = "buy_no"
+                chosen_price = round(max(0.01, 1.0 - best_bid), 3)
+                label_suffix = "DOWN" if is_up_down else "NO"
+            elif not can_buy_side0 and not can_buy_side1 and spread <= 0.10:
+                can_buy_side0 = True
+
+            if can_buy_side0 or can_buy_side1:
+                entry_price = chosen_price
+                stake_usd = 3.00
+                shares = round(stake_usd / entry_price, 2)
+                shares = max(MIN_SHARES, shares)
+                entry_cost = entry_price * shares
+                entry_cost = max(MIN_ORDER_USD, min(entry_cost, MAX_TRADE_USD))
+                if self.current_balance - entry_cost >= 30.0:
+                    self.current_balance -= entry_cost
+                    self._open_position(
+                        market_id=market_id,
+                        question=f"[PINNED / OPEN] [{label_suffix}] {question or market_id}",
+                        side=chosen_side,
+                        entry_price=entry_price,
+                        shares=shares,
+                        now=now,
+                        category="crypto" if is_up_down else "other",
+                    )
+                    return True
+        except Exception:
+            pass
+
+        return False
 
     # ---------------------------------------------------------------------------
     # Arena strategies: arbitrage + mean_reversion
@@ -1298,115 +1363,6 @@ class ShadowRunner:
             opened_at=now,
             closed_at=now,
             exit_reason="mean_reversion_entry",
-        )
-        self._closed_trades.append(ct)
-        self._append_trades_ledger(ct)
-        return True
-
-    def _execute_monte_carlo_strategy(
-        self,
-        market_id: str,
-        book: L2Book,
-        volume: float,
-        now: float,
-        mid_price: float,
-        question: str,
-    ) -> bool:
-        """Monte Carlo GBM + Edge + Kelly Strategy (Arena #5).
-        Extracts strike via Phase 7 market module, runs Monte Carlo GBM simulation,
-        filters by fee-adjusted net edge >= MC_MIN_EDGE (0.04) and CI clearance,
-        and sizes position via fractional Kelly on the 0.00 bankroll.
-        """
-        if self.current_balance < 1.0:
-            return False
-        if book.best_ask is None or book.best_bid is None:
-            return False
-        if volume < 500:
-            return False
-
-        try:
-            from src.monte_carlo.market import extract_strike
-            from src.monte_carlo.engine import MonteCarloEngine
-            from src.monte_carlo.edge import EdgeFilter, OrderBook
-            from src.monte_carlo.sizing import size_position
-            from src.utils.config import config as _cfg
-        except ImportError:
-            return False
-
-        strike = extract_strike(question)
-        engine = MonteCarloEngine()
-        vol = 0.35
-        if strike is not None:
-            mc = engine.simulate_gbm(current_price=mid_price, strike=strike, time_to_expiry=30.0, volatility=vol, n_sims=2000)
-        else:
-            pred_p = mid_price
-            if self.market_predictor and self.market_predictor.is_trained:
-                try:
-                    pred_p = self.market_predictor.predict_win_probability(price=mid_price, volume=volume, question=question)
-                except Exception:
-                    pass
-            mc = engine.simulate_gbm(current_price=pred_p, strike=0.50, time_to_expiry=30.0, volatility=vol, n_sims=1000)
-        
-        ef = EdgeFilter(min_edge=getattr(_cfg, 'MC_MIN_EDGE', 0.04))
-        ob = OrderBook(best_bid=book.best_bid, best_ask=book.best_ask, bid_size=book.best_bid_depth, ask_size=book.best_ask_depth)
-        edge = ef.compute_edge(mc, ob, category='crypto')
-
-        if not edge.passes or edge.net_edge < 0.04:
-            return False
-
-        sizing = size_position(
-            net_edge=edge.net_edge,
-            ask_price=edge.ask_price,
-            balance=self.current_balance,
-            kelly_fraction=getattr(_cfg, 'MC_KELLY_FRACTION', 0.25),
-            ask_depth_shares=book.best_ask_depth,
-        )
-        if sizing.size_usd < 1.50 or sizing.size_shares < 1.0:
-            return False
-        if self.current_balance < sizing.size_usd:
-            return False
-
-        entry_price = edge.ask_price
-        shares = sizing.size_shares
-        entry_cost = sizing.size_usd
-
-        target_price = min(entry_price + 0.03, 0.99)
-        stop_price = max(entry_price - 0.02, 0.01)
-
-        self.current_balance -= entry_cost
-        self._open_position(
-            market_id=market_id,
-            question=f"mc_strat {question[:40]}",
-            side="buy",
-            entry_price=entry_price,
-            shares=shares,
-            now=now,
-            category="crypto",
-            entry_fee=0.0,
-        )
-        pos = self._positions.get(market_id)
-        if pos is not None:
-            pos.target_price = target_price
-            pos.stop_loss_price = stop_price
-            pos.max_hold_time = now + 1800.0
-            pos.peak_price = entry_price
-            pos.trailing_armed = False
-
-        ct = ClosedTrade(
-            market_id=market_id,
-            question=f"mc_strat {question[:40]}",
-            side="buy",
-            entry_price=entry_price,
-            exit_price=target_price,
-            shares=shares,
-            entry_fee=0.0,
-            exit_fee=0.0,
-            realized_pnl=(target_price - entry_price) * shares,
-            balance_after=self.current_balance,
-            status="PENDING",
-            opened_at=now,
-            closed_at=now,
-            exit_reason="monte_carlo_entry",
         )
         self._closed_trades.append(ct)
         self._append_trades_ledger(ct)

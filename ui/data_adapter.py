@@ -26,14 +26,14 @@ class BotSnapshot:
     mode: str = "PAPER"
     ws_connected: bool = True
     ws_latency_ms: int = 14
-    starting_bankroll: float = 20.0
-    total_equity: float = 20.0
+    starting_bankroll: float = 40.0
+    total_equity: float = 40.0
     session_pnl: float = 0.0
     peak_pnl: float = 0.0
     max_drawdown_usd: float = 0.0
     drawdown_pct: float = 0.0
-    daily_loss_limit: float = 5.0
-    daily_loss_remaining: float = 5.0
+    daily_loss_limit: float = 10.0
+    daily_loss_remaining: float = 10.0
     kelly_fraction: float = 0.125
     kelly_max: float = 0.250
     wins: int = 0
@@ -103,6 +103,14 @@ class ReadOnlyBotAdapter:
             return []
         return rows
 
+    def _fmt_time(self, ts: float) -> str:
+        if ts > 0:
+            try:
+                return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H:%M:%S")
+            except (OverflowError, OSError, ValueError):
+                return "--:--:--"
+        return "--:--:--"
+
     def _read_sqlite_trades(self, snap: BotSnapshot) -> None:
         if not self.db_path.exists():
             return
@@ -118,16 +126,11 @@ class ReadOnlyBotAdapter:
                     rec = dict(zip(cols, row))
                     pnl = float(rec.get("realized_pnl") or rec.get("pnl") or 0.0)
                     ts = float(rec.get("timestamp") or 0.0)
-                    t_str = (
-                        datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H:%M:%S")
-                        if ts > 0
-                        else "--:--:--"
-                    )
                     t_type = "win" if pnl > 0 else ("loss" if pnl < 0 else "hedge")
                     snap.trades.append(
                         TradeItem(
                             trade_id=str(rec.get("id") or rec.get("market_id") or "?"),
-                            time_str=t_str,
+                            time_str=self._fmt_time(ts),
                             market=str(rec.get("question") or rec.get("market_id") or "POLY-MKT"),
                             side=f"{rec.get('side', 'YES')} @ {float(rec.get('entry_price') or 0.0):.2f}",
                             size=f"{float(rec.get('shares') or 0.0):.1f} sh",
@@ -145,144 +148,194 @@ class ReadOnlyBotAdapter:
         rows = self._read_jsonl(self.ledger_path, limit=150)
         for rec in rows:
             if rec.get("event") == "CYCLE_SNAPSHOT" or "stats" in rec:
+                if rec.get("starting_bankroll") is not None:
+                    snap.starting_bankroll = float(rec["starting_bankroll"])
                 stats = rec.get("stats") or {}
                 snap.cycle = int(stats.get("cycle") or rec.get("cycle") or snap.cycle)
                 snap.elapsed_ms = float(stats.get("elapsed_ms") or rec.get("elapsed_ms") or snap.elapsed_ms)
                 snap.fetched = int(stats.get("fetched") or 0)
                 snap.vetted = int(stats.get("vetted") or 0)
                 snap.open_positions = int(stats.get("open_positions") or rec.get("open_positions") or 0)
-                eq = rec.get("total_equity") or rec.get("current_balance")
-                if eq is not None and float(eq) > 0:
+                eq = rec.get("total_equity")
+                if eq is None:
+                    eq = rec.get("current_balance")
+                if eq is not None:
                     snap.total_equity = float(eq)
-                else:
-                    snap.total_equity = snap.starting_bankroll
-                snap.session_pnl = snap.total_equity - snap.starting_bankroll
-                snap.pnl_curve.append(snap.session_pnl)
-                # Capture the latest scanner telemetry for the trade tape.
+                    snap.session_pnl = snap.total_equity - snap.starting_bankroll
+                    snap.pnl_curve.append(snap.session_pnl)
                 snap.scanner_telemetry = (
-                    f"[SCANNER] Cycle #{snap.cycle} · "
-                    f"Fetched {snap.fetched} · "
-                    f"Vetted {snap.vetted} · "
+                    f"[SCANNER] Cycle #{snap.cycle} | "
+                    f"Fetched {snap.fetched} | "
+                    f"Vetted {snap.vetted} | "
                     f"Filled {stats.get('filled', 0)}"
                 )
 
     def _read_trades_history(self, snap: BotSnapshot) -> None:
-        rows = self._read_jsonl(self.trades_path, limit=120)
-        cycle_rows = self._read_jsonl(self.ledger_path, limit=8)
+        rows = self._read_jsonl(self.trades_path, limit=200)
         cycle_rows = [
-            r for r in cycle_rows if r.get("event") == "CYCLE_SNAPSHOT"
+            r for r in self._read_jsonl(self.ledger_path, limit=10)
+            if r.get("event") == "CYCLE_SNAPSHOT"
         ]
+        latest = cycle_rows[-1] if cycle_rows else None
+        live_active = latest.get("active_position") if isinstance(latest, dict) else None
 
-        parsed: list[TradeItem] = []
-        open_by_market: dict[str, TradeItem] = {}
+        open_by_key: dict[str, dict[str, Any]] = {}
+        closed_items: list[TradeItem] = []
         wins, losses = 0, 0
         cum_pnl = 0.0
-        curve: list[float] = []
+        closed_curve: list[float] = []
+
         for idx, rec in enumerate(rows, start=1):
             ev = str(rec.get("event", "")).upper()
-            pnl = float(rec.get("realized_pnl") or 0.0)
+            status = str(rec.get("status", "")).upper()
             ts = float(rec.get("timestamp") or 0.0)
-            t_str = (
-                datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H:%M:%S")
-                if ts > 0
-                else "--:--:--"
-            )
-            market = str(rec.get("question") or rec.get("market_id") or "MKT")
-            entry_px = float(rec.get("entry_price") or 0.0)
+            key = str(rec.get("order_id") or rec.get("market_id") or idx)
+            market_raw = str(rec.get("question") or rec.get("market_id") or "MKT")
+            side_label = str(rec.get("side") or "YES").upper()
+            entry_px = float(rec.get("entry_price") or rec.get("entry_ask") or 0.0)
             shares = float(rec.get("shares") or 0.0)
-            strat = rec.get("strategy") or "arbitrage"
-            reason = rec.get("exit_reason") or ev
+            stake = float(rec.get("stake") or (entry_px * shares))
 
-            item = TradeItem(
-                trade_id=str(rec.get("market_id") or idx),
-                time_str=t_str,
-                market=market,
-                side=f"{rec.get('side', 'YES')} @ {entry_px:.3f}",
-                size=f"{shares:.1f} sh",
-                pnl=pnl,
-                trade_type="hedge",
-                trail=f"LEAD -> RESEARCH ({strat}) -> RISK (4-Bucket) -> TRADER ({reason})",
-                timestamp=ts,
-            )
+            is_open = ev in ("OPEN", "TRADE_OPENED") or (not ev and status == "OPEN")
+            is_close = ev in ("CLOSE", "TRADE_CLOSED") or status in ("WIN", "LOSS")
 
-            if ev == "OPEN":
-                open_by_market[market] = item
-                snap.live_open_positions.append(item)
-            elif ev == "CLOSE":
-                # Remove the matching open position if present.
-                open_by_market.pop(market, None)
-                snap.live_open_positions = [
-                    p for p in snap.live_open_positions if p.market != market
-                ]
-                if pnl > 0:
+            if is_open and not is_close:
+                open_by_key[key] = rec
+            elif is_close:
+                open_by_key.pop(key, None)
+                # Also pop any open entry for the same market_id if order_id wasn't present
+                mid = str(rec.get("market_id") or "")
+                if mid:
+                    for k in [k for k, v in open_by_key.items() if str(v.get("market_id") or "") == mid]:
+                        open_by_key.pop(k, None)
+
+                raw_pnl = rec.get("realized_pnl")
+                if raw_pnl is None:
+                    raw_pnl = rec.get("pnl")
+                pnl = float(raw_pnl or 0.0)
+                exit_px = float(rec.get("exit_price") or rec.get("current_price") or entry_px)
+                reason = str(rec.get("exit_reason") or status or "CLOSED")
+
+                if pnl > 0 or status == "WIN":
                     wins += 1
                     t_type = "win"
-                elif pnl < 0:
+                    tag = "[WIN]"
+                elif pnl < 0 or status == "LOSS":
                     losses += 1
                     t_type = "loss"
+                    tag = "[LOSS]"
                 else:
                     t_type = "hedge"
-                item.trade_type = t_type
+                    tag = "[EVEN]"
+
                 cum_pnl += pnl
-                curve.append(cum_pnl)
-                parsed.append(item)
+                closed_curve.append(cum_pnl)
+                closed_items.append(
+                    TradeItem(
+                        trade_id=key,
+                        time_str=self._fmt_time(ts),
+                        market=f"{tag} {market_raw}",
+                        side=f"{side_label} {entry_px:.2f}->{exit_px:.2f}",
+                        size=f"${stake:.2f}",
+                        pnl=pnl,
+                        trade_type=t_type,
+                        trail=(
+                            f"CLOSED ({reason}) | {side_label} {market_raw} | "
+                            f"Ask {entry_px:.3f} -> Bid {exit_px:.3f} | "
+                            f"Stake ${stake:.2f} ({shares:.2f} sh) | Realized {pnl:+.4f}"
+                        ),
+                        timestamp=ts,
+                    )
+                )
 
-        # Prepend open positions at the top of the trade tape with [OPEN] tag.
-        for pos in list(reversed(snap.live_open_positions)):
-            pos_trade = TradeItem(
-                trade_id=pos.trade_id,
-                time_str=pos.time_str,
-                market=pos.market,
-                side=pos.side + "  [OPEN]",
-                size=pos.size,
-                pnl=0.0,  # live unrealized PnL (price not tracked in ledger)
-                trade_type="open",
-                trail=pos.trail + "  [live unrealized]",
-                timestamp=pos.timestamp,
+        # Build live pinned items (prefer live mark-to-market from latest CYCLE_SNAPSHOT)
+        live_list = latest.get("open_positions_list") if isinstance(latest, dict) else None
+        pinned_records: list[dict[str, Any]] = []
+        if isinstance(live_list, list) and live_list:
+            pinned_records.extend([x for x in live_list if isinstance(x, dict)])
+        elif isinstance(live_active, dict) and live_active:
+            pinned_records.append(live_active)
+        elif open_by_key:
+            pinned_records.extend(open_by_key.values())
+
+        pinned_items: list[TradeItem] = []
+        snap.live_open_positions = []
+        for pos in pinned_records:
+            ts = float(pos.get("timestamp") or 0.0)
+            market_raw = str(pos.get("question") or pos.get("market_id") or "MKT")
+            side_label = str(pos.get("side") or "YES").upper()
+            asset_tag = str(pos.get("asset") or "CRYPTO").upper()
+            entry_px = float(pos.get("entry_price") or pos.get("entry_ask") or 0.0)
+            live_px = float(pos.get("current_price") or pos.get("live_bid") or entry_px)
+            shares = float(pos.get("shares") or 0.0)
+            stake = float(pos.get("stake") or (entry_px * shares))
+            un_pnl = float(pos.get("unrealized_pnl") if pos.get("unrealized_pnl") is not None else (pos.get("pnl") or 0.0))
+            pct_val = pos.get("pct_change")
+            if pct_val is None:
+                pct_val = (((live_px - entry_px) / entry_px) * 100.0) if entry_px > 0 else 0.0
+            pct_f = float(pct_val)
+            rel_str = str(pos.get("price_rel") or ("ABOVE" if live_px > entry_px else ("BELOW" if live_px < entry_px else "AT")))
+            tok = str(pos.get("token_id") or "")[:8]
+
+            item = TradeItem(
+                trade_id=str(pos.get("order_id") or pos.get("market_id") or "OPEN"),
+                time_str=self._fmt_time(ts),
+                market=f"[PINNED {asset_tag}/{side_label}] {market_raw}",
+                side=f"{entry_px:.2f}->{live_px:.2f} {pct_f:+.1f}% {rel_str}",
+                size=f"${stake:.2f}",
+                pnl=un_pnl,
+                trade_type="loss" if un_pnl < -1e-6 else ("win" if un_pnl > 1e-6 else "open"),
+                trail=(
+                    f"[PINNED LIVE] [{asset_tag}/{side_label}] {market_raw} | "
+                    f"Ask {entry_px:.3f} -> Bid {live_px:.3f} ({pct_f:+.2f}% {rel_str}) | "
+                    f"Stake ${stake:.2f} ({shares:.2f} sh) | Live P&L {un_pnl:+.4f} | tok={tok}"
+                ),
+                timestamp=ts,
             )
-            parsed.insert(0, pos_trade)
+            snap.live_open_positions.append(item)
+            pinned_items.append(item)
 
-        if parsed:
-            snap.trades = list(reversed(parsed[-30:]))
-            snap.wins = wins
-            snap.losses = losses
-            if curve:
-                snap.pnl_curve = curve
-                snap.session_pnl = curve[-1]
-                snap.total_equity = max(snap.starting_bankroll + snap.session_pnl, snap.starting_bankroll)
-            else:
-                snap.total_equity = snap.starting_bankroll
+        snap.wins = wins
+        snap.losses = losses
 
-        # Always append live scanner heartbeat rows so TRADE TAPE streams live
-        # cycle activity even when trades_history.jsonl has 0 rows.
-        latest = cycle_rows[-1] if cycle_rows else None
+        # Order: PINNED open positions at VERY TOP, then newest closed trades
+        tape: list[TradeItem] = list(pinned_items) + list(reversed(closed_items[-25:]))
+
+        # Append live scanner heartbeat at bottom
         if latest:
             stats = latest.get("stats") or {}
-            eq = latest.get("total_equity") or latest.get("current_balance") or snap.starting_bankroll
+            cash_val = latest.get("cash")
+            if cash_val is None:
+                cash_val = latest.get("current_balance")
+            if cash_val is None:
+                cash_val = snap.total_equity
+            eq_val = latest.get("total_equity") or cash_val
             ts = float(latest.get("timestamp") or 0.0)
-            t_str = (
-                datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H:%M:%S")
-                if ts > 0
-                else "--:--:--"
-            )
-            snap.trades.append(
+            tape.append(
                 TradeItem(
                     trade_id="scanner",
-                    time_str=t_str,
+                    time_str=self._fmt_time(ts),
                     market="LIVE SCANNER",
                     side=f"Cycle #{snap.cycle}",
-                    size=f"Cash ${float(eq):,.2f}",
+                    size=f"Cash ${float(cash_val):,.2f}",
                     pnl=float(snap.session_pnl),
                     trade_type="scanner",
                     trail=(
-                        f"[SCANNER] Cycle #{snap.cycle} · "
-                        f"Fetched {snap.fetched} · Vetted {snap.vetted} · "
-                        f"Filled {stats.get('filled', 0)} · Open {snap.open_positions} · "
-                        f"Equity ${float(eq):,.2f}"
+                        f"[SCANNER] Cycle #{snap.cycle} | "
+                        f"Fetched {snap.fetched} | Vetted {snap.vetted} | "
+                        f"Open {snap.open_positions} | Cash ${float(cash_val):,.2f} | Equity ${float(eq_val):,.2f}"
                     ),
                     timestamp=snap.elapsed_ms,
                 )
             )
+
+        if tape:
+            snap.trades = tape
+
+        if not snap.pnl_curve and closed_curve:
+            snap.pnl_curve = closed_curve
+            snap.session_pnl = closed_curve[-1]
+            snap.total_equity = snap.starting_bankroll + snap.session_pnl
 
         snap.agent_tasks = [
             f"Orchestrating {snap.fetched} markets",
@@ -331,35 +384,34 @@ class ReadOnlyBotAdapter:
             mode="PAPER",
             ws_connected=True,
             ws_latency_ms=14,
-            starting_bankroll=1000.0,
-            total_equity=3847.50,
-            session_pnl=2847.50,
-            peak_pnl=3190.00,
-            max_drawdown_usd=640.00,
-            drawdown_pct=32.0,
-            daily_loss_limit=2000.0,
-            daily_loss_remaining=1360.0,
+            starting_bankroll=40.0,
+            total_equity=42.85,
+            session_pnl=2.85,
+            peak_pnl=3.19,
+            max_drawdown_usd=0.64,
+            drawdown_pct=6.4,
+            daily_loss_limit=10.0,
+            daily_loss_remaining=9.36,
             kelly_fraction=0.184,
             kelly_max=0.250,
             wins=4,
             losses=1,
-            open_positions=2,
+            open_positions=1,
             fetched=100,
-            vetted=24,
+            vetted=20,
             cycle=42,
             elapsed_ms=412.0,
             agent_tasks=[
-                "Orchestrating 4 active",
-                "Scoring 14 CLOB spreads",
-                "Kelly 0.184 | DD 32.0%",
-                "Filled YES @ 0.64 (400)",
-                "SQLite sync 100ms | OK",
+                "Orchestrating 100 markets",
+                "Scoring 20 CLOB spreads",
+                "Kelly 0.184 | DD 6.4%",
+                "Open 1 | 4W/1L",
+                "Cycle #42 | Vetted 20 | Open 1",
             ],
-            pnl_curve=[120.0, 480.0, 310.0, 950.0, 1420.0, 1180.0, 2100.0, 2847.5],
+            pnl_curve=[0.12, 0.48, 0.31, 0.95, 1.42, 1.18, 2.10, 2.85],
             trades=[
-                TradeItem("4092", "08:36:12", "US-FED-RATE-HOLD-DEC", "YES @ 0.64", "400 USDC", 142.80, "win", "LEAD -> RESEARCH (+4.2% edge) -> RISK (Kelly 0.184) -> TRADER (Filled)"),
-                TradeItem("4091", "08:34:48", "BTC-105K-EOY-2026", "NO @ 0.41", "250 USDC", -58.40, "loss", "LEAD -> RESEARCH (momentum fade) -> RISK (DD 32%) -> TRADER (Stopped)"),
-                TradeItem("4090", "08:31:05", "ETH-ETF-INFLOW-WK49", "YES @ 0.72", "300 USDC", 0.00, "hedge", "LEAD -> RISK (delta hedge) -> TRADER (Passive limit)"),
-                TradeItem("4089", "08:28:19", "UK-CPI-BELOW-2.5", "YES @ 0.53", "500 USDC", 215.00, "win", "LEAD -> RESEARCH (macro surprise) -> RISK (Kelly 0.19) -> TRADER (Filled)"),
+                TradeItem("4092", "08:36:12", "[PINNED] US-FED-RATE-HOLD-DEC", "YES 0.64->0.65", "$3.00", 0.05, "open", "[PINNED LIVE] YES @ 0.64 -> 0.65"),
+                TradeItem("4091", "08:34:48", "[WIN] BTC-105K-EOY-2026", "NO 0.41->0.44", "$3.00", 0.22, "win", "CLOSED (TAKE_PROFIT)"),
+                TradeItem("4090", "08:31:05", "[LOSS] ETH-ETF-INFLOW-WK49", "YES 0.72->0.70", "$3.00", -0.08, "loss", "CLOSED (STOP_LOSS)"),
             ],
         )
