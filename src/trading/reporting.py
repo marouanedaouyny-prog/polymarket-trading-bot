@@ -59,6 +59,8 @@ class TournamentReplayRunner:
         system_b_trades: List[Dict[str, Any]] = []
         shared_rejections: List[Dict[str, Any]] = []
 
+        market_price_history: Dict[str, List[float]] = {}
+
         # Process each chronological observation
         for obs in observations:
             obs_ts = obs.get("observation_ts", datetime.now(timezone.utc).isoformat())
@@ -67,25 +69,55 @@ class TournamentReplayRunner:
             domain = obs.get("domain", "crypto_updown")
             orderbook = obs.get("full_orderbook_depth")
             resolved_outcome = obs.get("resolved_outcome")
+            obs_meta = obs.get("metadata", {})
 
-            # Build market snapshot
-            prices = [float(x.get("price", 0.5)) for x in (obs.get("trades") or [{"price": 0.5}])]
-            volumes = [float(x.get("size", 100.0)) for x in (obs.get("trades") or [{"size": 100.0}])]
-            current_price = prices[-1] if prices else 0.5
+            bid = obs_meta.get("bid", 0.49)
+            ask = obs_meta.get("ask", 0.51)
+            spread = obs_meta.get("spread", ask - bid)
+            imbalance = obs_meta.get("imbalance", obs_meta.get("imb", 0.0))
+            fair_prob = obs_meta.get("mc_p_win")
+
+            if not orderbook and bid is not None and ask is not None:
+                orderbook = {
+                    "bids": [{"price": float(bid), "size": 100.0}],
+                    "asks": [{"price": float(ask), "size": 100.0}],
+                }
+
+            # Maintain rolling price history per market_id (zero look-ahead)
+            if market_id not in market_price_history:
+                market_price_history[market_id] = []
+            prices = market_price_history[market_id]
+            current_price = float(ask if ask is not None else 0.5)
+            prices.append(current_price)
+
+            # Mark open positions to executable Bid on subsequent observations
+            for sid, acc in tournament.accounts.items():
+                if market_id in acc.state.positions:
+                    acc.mark_to_market(orderbook)
+            if shared_allocator.open_position and shared_allocator.open_position.get("market_id") == market_id:
+                shared_allocator.mark_to_market(orderbook)
+
+            snapshot_metadata = {
+                "domain": domain,
+                "category": category,
+                "orderbook": orderbook,
+                "bid": bid,
+                "ask": ask,
+                "spread": spread,
+                "imbalance": imbalance,
+                "resolution_rules_verified": obs.get("resolution_rules_verified", False),
+            }
+            if fair_prob is not None:
+                snapshot_metadata["fair_probability"] = float(fair_prob)
 
             snapshot = MarketSnapshot(
                 market_id=market_id,
                 prices=prices,
-                volumes=volumes,
+                volumes=[float(x.get("size", 100.0)) for x in (obs.get("trades") or [{"size": 100.0}])],
                 current_price=current_price,
                 days_left=5,
                 question=obs.get("resolution_criteria", ""),
-                metadata={
-                    "domain": domain,
-                    "category": category,
-                    "orderbook": orderbook,
-                    "resolution_rules_verified": obs.get("resolution_rules_verified", False),
-                },
+                metadata=snapshot_metadata,
             )
 
             # Evaluate strategy signals via Registry
@@ -220,7 +252,15 @@ class TournamentReplayRunner:
 
         tournament_strategy_metrics = {}
         for sid, trades in system_a_trades.items():
-            tournament_strategy_metrics[sid] = asdict(compute_metrics(trades, is_oos=True))
+            m = compute_metrics(trades, is_oos=True)
+            acc = tournament.get_account(sid)
+            stats = registry.get_strategy_stats(sid)
+            strat_report = asdict(m)
+            strat_report["unrealized_pnl"] = acc.state.unrealized_pnl
+            strat_report["unsettled_exposure_usd"] = acc.state.deployed
+            strat_report["rejected_count"] = stats["rejected_count"]
+            strat_report["top_rejection_reasons"] = stats["top_rejection_reasons"]
+            tournament_strategy_metrics[sid] = strat_report
 
         # -------------------------------------------------------------------
         # Export Reports
@@ -231,6 +271,7 @@ class TournamentReplayRunner:
             "shared_portfolio": {
                 "description": "System B: Single $40 / $30 reserve / $10 cap portfolio enforcing MAX_OPEN_POSITIONS=1",
                 "metrics": asdict(shared_portfolio_metrics),
+                "unrealized_pnl": shared_allocator.state.unrealized_pnl,
                 "unsettled_exposure_usd": shared_allocator.state.deployed,
                 "rejections": shared_rejections[-20:],
             },
@@ -251,12 +292,34 @@ class TournamentReplayRunner:
         csv_path = self.output_dir / "tournament_summary.csv"
         with open(csv_path, "w", newline="", encoding="utf-8") as csvfile:
             writer = csv.writer(csvfile)
-            writer.writerow(["Entity_Type", "Name", "Net_Realized_PnL", "ROI_Pct", "Win_Rate", "Profit_Factor", "Max_DD_USD", "Sharpe", "Trades"])
-            writer.writerow(["Shared_Portfolio", "SharedPortfolio", shared_portfolio_metrics.net_realized_pnl, shared_portfolio_metrics.net_roi_pct, shared_portfolio_metrics.win_rate, shared_portfolio_metrics.profit_factor, shared_portfolio_metrics.max_drawdown_usd, shared_portfolio_metrics.sharpe_ratio, shared_portfolio_metrics.trade_count])
+            writer.writerow([
+                "Entity_Type", "Name", "Net_Realized_PnL", "Unrealized_PnL", "Unsettled_Exposure_USD",
+                "ROI_Pct", "Win_Rate", "Profit_Factor", "Max_DD_USD", "Brier_Score", "Log_Loss",
+                "Total_Fees_USD", "Total_Slippage_USD", "Fill_Rate", "Trades", "Rejected_Count"
+            ])
+            writer.writerow([
+                "Shared_Portfolio", "SharedPortfolio", shared_portfolio_metrics.net_realized_pnl,
+                shared_allocator.state.unrealized_pnl, shared_allocator.state.deployed,
+                shared_portfolio_metrics.net_roi_pct, shared_portfolio_metrics.win_rate,
+                shared_portfolio_metrics.profit_factor, shared_portfolio_metrics.max_drawdown_usd,
+                shared_portfolio_metrics.brier_score, shared_portfolio_metrics.log_loss,
+                shared_portfolio_metrics.total_fees_usd, shared_portfolio_metrics.total_slippage_usd,
+                shared_portfolio_metrics.fill_rate, shared_portfolio_metrics.trade_count, 0
+            ])
             for sid, m in tournament_strategy_metrics.items():
-                writer.writerow(["Tournament_Strategy", sid, m["net_realized_pnl"], m["net_roi_pct"], m["win_rate"], m["profit_factor"], m["max_drawdown_usd"], m["sharpe_ratio"], m["trade_count"]])
+                writer.writerow([
+                    "Tournament_Strategy", sid, m["net_realized_pnl"], m["unrealized_pnl"], m["unsettled_exposure_usd"],
+                    m["net_roi_pct"], m["win_rate"], m["profit_factor"], m["max_drawdown_usd"],
+                    m["brier_score"], m["log_loss"], m["total_fees_usd"], m["total_slippage_usd"],
+                    m["fill_rate"], m["trade_count"], m["rejected_count"]
+                ])
             for b_name, bm in [("NoTrade", no_trade_metrics), ("MarketImplied", market_implied_metrics), ("BuyAndHold", buy_hold_metrics)]:
-                writer.writerow(["Baseline", b_name, bm.net_realized_pnl, bm.net_roi_pct, bm.win_rate, bm.profit_factor, bm.max_drawdown_usd, bm.sharpe_ratio, bm.trade_count])
+                writer.writerow([
+                    "Baseline", b_name, bm.net_realized_pnl, 0.0, 0.0,
+                    bm.net_roi_pct, bm.win_rate, bm.profit_factor, bm.max_drawdown_usd,
+                    bm.brier_score, bm.log_loss, bm.total_fees_usd, bm.total_slippage_usd,
+                    bm.fill_rate, bm.trade_count, 0
+                ])
 
         md_path = self.output_dir / "tournament_report.md"
         md_content = f"""# Tournament Replay & Out-of-Sample Evaluation Report
@@ -270,19 +333,27 @@ class TournamentReplayRunner:
 
 ## 1. System B: Shared Portfolio Allocator ($40 Pool, Max Open = 1)
 - **Net Realized PnL:** ${shared_portfolio_metrics.net_realized_pnl:+.2f}
+- **Unrealized PnL:** ${shared_allocator.state.unrealized_pnl:+.2f}
 - **Net ROI:** {shared_portfolio_metrics.net_roi_pct:+.2f}%
 - **Win Rate:** {shared_portfolio_metrics.win_rate * 100:.1f}%
 - **Profit Factor:** {shared_portfolio_metrics.profit_factor:.2f}
 - **Max Drawdown:** ${shared_portfolio_metrics.max_drawdown_usd:.2f}
 - **Unsettled Exposure:** ${shared_allocator.state.deployed:.2f}
+- **Fees / Slippage:** ${shared_portfolio_metrics.total_fees_usd:.2f} / ${shared_portfolio_metrics.total_slippage_usd:.2f}
+- **Brier Score / Log Loss:** {shared_portfolio_metrics.brier_score:.4f} / {shared_portfolio_metrics.log_loss:.4f}
 
 ---
 
 ## 2. System A: Independent Strategy Tournament [COUNTERFACTUAL — DO NOT SUM]
 """
         for sid, m in tournament_strategy_metrics.items():
+            top_rej_str = ", ".join([f"{r[0]} ({r[1]})" for r in m["top_rejection_reasons"]]) or "None"
             md_content += f"""### Strategy: `{sid}`
-- Net PnL: ${m['net_realized_pnl']:+.2f} | ROI: {m['net_roi_pct']:+.2f}% | Win Rate: {m['win_rate']*100:.1f}% | PF: {m['profit_factor']:.2f} | Trades: {m['trade_count']}
+- **Net Realized PnL:** ${m['net_realized_pnl']:+.2f} | **Unrealized PnL:** ${m['unrealized_pnl']:+.2f} | **Exposure:** ${m['unsettled_exposure_usd']:+.2f}
+- **ROI:** {m['net_roi_pct']:+.2f}% | **Win Rate:** {m['win_rate']*100:.1f}% | **PF:** {m['profit_factor']:.2f} | **Max DD:** ${m['max_drawdown_usd']:.2f}
+- **Brier Score:** {m['brier_score']:.4f} | **Log Loss:** {m['log_loss']:.4f} | **Fees:** ${m['total_fees_usd']:.2f} | **Slippage:** ${m['total_slippage_usd']:.2f}
+- **Trades:** {m['trade_count']} | **Fill Rate:** {m['fill_rate']*100:.1f}% | **Rejected Count:** {m['rejected_count']}
+- **Top Rejections:** {top_rej_str}
 """
 
         md_content += f"""

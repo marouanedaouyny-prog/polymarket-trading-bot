@@ -17,6 +17,15 @@ from src.trading.strategies import (
     MeanReversionStrategy,
     VolumeSpikeStrategy,
 )
+from src.trading.strategy_families import (
+    ProbabilityValueStrategy,
+    OrderFlowMomentumStrategy,
+    MarketMakingStrategy,
+)
+from src.trading.arbitrage import (
+    IntraMarketArbitrageStrategy,
+    CombinatorialArbitrageStrategy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,19 +48,53 @@ class StrategyRegistry:
         self.strategies: Dict[str, BaseStrategy] = {}
         self.configs: Dict[str, StrategyConfig] = {}
         self.evaluation_logs: List[Dict[str, Any]] = []
+        self.rejection_counts: Dict[str, int] = {}
+        self.rejection_reasons: Dict[str, Dict[str, int]] = {}
 
-        # Register default repository strategies
+        # Register default repository strategies & Phase 4 strategies
         self.register("momentum", MomentumStrategy(), StrategyConfig(strategy_id="momentum", domain="both"))
         self.register("mean_reversion", MeanReversionStrategy(), StrategyConfig(strategy_id="mean_reversion", domain="both"))
         self.register("volume_spike", VolumeSpikeStrategy(), StrategyConfig(strategy_id="volume_spike", domain="both"))
+        self.register("probability_value", ProbabilityValueStrategy(), StrategyConfig(strategy_id="probability_value", domain="event_yesno"))
+        self.register("intra_market_arb", IntraMarketArbitrageStrategy(), StrategyConfig(strategy_id="intra_market_arb", domain="both"))
+        self.register("combinatorial_arb", CombinatorialArbitrageStrategy(), StrategyConfig(strategy_id="combinatorial_arb", domain="both"))
+        self.register("order_flow_momentum", OrderFlowMomentumStrategy(), StrategyConfig(strategy_id="order_flow_momentum", domain="crypto_updown"))
+        self.register("market_making", MarketMakingStrategy(), StrategyConfig(strategy_id="market_making", domain="both"))
 
     def register(self, strategy_id: str, strategy: BaseStrategy, config: StrategyConfig) -> None:
         self.strategies[strategy_id] = strategy
         self.configs[strategy_id] = config
+        if strategy_id not in self.rejection_counts:
+            self.rejection_counts[strategy_id] = 0
+        if strategy_id not in self.rejection_reasons:
+            self.rejection_reasons[strategy_id] = {}
 
     def unregister(self, strategy_id: str) -> None:
         self.strategies.pop(strategy_id, None)
         self.configs.pop(strategy_id, None)
+        self.rejection_counts.pop(strategy_id, None)
+        self.rejection_reasons.pop(strategy_id, None)
+
+    def _record_rejection(self, strat_id: str, market_id: str, reason: str):
+        self.rejection_counts[strat_id] = self.rejection_counts.get(strat_id, 0) + 1
+        if strat_id not in self.rejection_reasons:
+            self.rejection_reasons[strat_id] = {}
+        self.rejection_reasons[strat_id][reason] = self.rejection_reasons[strat_id].get(reason, 0) + 1
+        self.evaluation_logs.append({
+            "strategy_id": strat_id,
+            "market_id": market_id,
+            "status": "rejected",
+            "rejection_reason": reason,
+        })
+
+    def get_strategy_stats(self, strat_id: str) -> Dict[str, Any]:
+        count = self.rejection_counts.get(strat_id, 0)
+        reasons_dict = self.rejection_reasons.get(strat_id, {})
+        top_reasons = sorted(reasons_dict.items(), key=lambda x: x[1], reverse=True)
+        return {
+            "rejected_count": count,
+            "top_rejection_reasons": top_reasons[:5],
+        }
 
     def evaluate_all(self, snapshot: MarketSnapshot) -> List[Signal]:
         """
@@ -68,29 +111,22 @@ class StrategyRegistry:
 
             if not config.enabled:
                 reason = "strategy disabled in config"
-                self.evaluation_logs.append({
-                    "strategy_id": strat_id,
-                    "market_id": snapshot.market_id,
-                    "status": "rejected",
-                    "rejection_reason": reason,
-                })
+                self._record_rejection(strat_id, snapshot.market_id, reason)
                 logger.info(f"Strategy {strat_id} rejected for {snapshot.market_id}: {reason}")
                 continue
 
             if config.domain != "both" and config.domain != market_domain:
                 reason = f"domain mismatch: strategy domain '{config.domain}' does not match market domain '{market_domain}'"
-                self.evaluation_logs.append({
-                    "strategy_id": strat_id,
-                    "market_id": snapshot.market_id,
-                    "status": "rejected",
-                    "rejection_reason": reason,
-                })
+                self._record_rejection(strat_id, snapshot.market_id, reason)
                 logger.info(f"Strategy {strat_id} rejected for {snapshot.market_id}: {reason}")
                 continue
 
             try:
                 signal = strategy.generate_signal(snapshot)
                 if signal.is_tradeable:
+                    if signal.metadata is None:
+                        signal.metadata = {}
+                    signal.metadata["strategy_id"] = strat_id
                     self.evaluation_logs.append({
                         "strategy_id": strat_id,
                         "market_id": snapshot.market_id,
@@ -103,20 +139,10 @@ class StrategyRegistry:
                     logger.info(f"Strategy {strat_id} accepted signal for {snapshot.market_id}")
                 else:
                     reason = f"signal not tradeable: action={signal.action}, conf={signal.confidence}, reason={signal.reason}"
-                    self.evaluation_logs.append({
-                        "strategy_id": strat_id,
-                        "market_id": snapshot.market_id,
-                        "status": "rejected",
-                        "rejection_reason": reason,
-                    })
+                    self._record_rejection(strat_id, snapshot.market_id, reason)
             except Exception as e:
                 reason = f"exception during signal generation: {e}"
-                self.evaluation_logs.append({
-                    "strategy_id": strat_id,
-                    "market_id": snapshot.market_id,
-                    "status": "rejected",
-                    "rejection_reason": reason,
-                })
+                self._record_rejection(strat_id, snapshot.market_id, reason)
                 logger.error(f"Strategy {strat_id} error on {snapshot.market_id}: {e}")
 
         return signals

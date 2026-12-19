@@ -15,6 +15,7 @@ if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
 
 from src.data.replay_store import ReplayStore
+from src.data.trace_importer import import_traces
 from src.trading.reporting import TournamentReplayRunner
 
 
@@ -22,6 +23,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run End-to-End Tournament Replay & Export Reports")
     parser.add_argument("--db", type=str, default="data/shadow/replay.db", help="Path to ReplayStore SQLite DB")
     parser.add_argument("--output-dir", type=str, default="data/results", help="Directory for exported reports")
+    parser.add_argument("--import-traces", nargs="+", metavar="JSONL_FILE",
+                        help="Import one or more JSONL trace files into --db before running replay")
     args = parser.parse_args()
 
     db_path = Path(args.db)
@@ -30,22 +33,17 @@ def main() -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
 
     store = ReplayStore(db_path=str(db_path))
-    if store.count() == 0:
-        print("Replay store is empty. Seeding sample observation for CLI demonstration...")
-        store.persist_observation(
-            observation_ts="2026-12-19T12:00:00",
-            market_id="mkt-cli-demo",
-            domain="crypto_updown",
-            category="crypto",
-            resolution_criteria="Will BTC reach 100k?",
-            resolution_rules_verified=True,
-            resolved_outcome=1,
-            resolved_ts="2026-12-19T13:00:00",
-            full_orderbook_depth={"bids": [{"price": 0.48, "size": 100}], "asks": [{"price": 0.52, "size": 100}]},
-            trades=[{"price": 0.52, "size": 10}],
-            volume=50000.0,
-            liquidity=10000.0,
-        )
+
+    # Import traces before running replay if requested
+    if args.import_traces:
+        results = import_traces(*args.import_traces, store=store)
+        total_imported = sum(r["imported"] for r in results.values())
+        total_skipped = sum(r["skipped"] for r in results.values())
+        print(f"Trace import: imported={total_imported}, skipped={total_skipped}")
+        for path, result in results.items():
+            print(f"  {path}: imported={result['imported']}, skipped={result['skipped']}")
+        if total_imported == 0:
+            print("Warning: no traces imported. Replay may be empty.")
 
     runner = TournamentReplayRunner(replay_store=store, output_dir=args.output_dir)
     report = runner.run_replay()

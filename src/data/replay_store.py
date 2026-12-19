@@ -60,9 +60,15 @@ class ReplayStore:
                 trades_json TEXT,
                 volume REAL,
                 liquidity REAL,
+                metadata_json TEXT DEFAULT '{}',
                 created_ts TEXT DEFAULT (datetime('now'))
             )
         ''')
+
+        c.execute("PRAGMA table_info(observations)")
+        columns = [col[1] for col in c.fetchall()]
+        if "metadata_json" not in columns:
+            c.execute("ALTER TABLE observations ADD COLUMN metadata_json TEXT DEFAULT '{}'")
 
         c.execute('''
             CREATE TABLE IF NOT EXISTS replay_metadata (
@@ -91,6 +97,7 @@ class ReplayStore:
         trades: Optional[List[Dict]] = None,
         volume: Optional[float] = None,
         liquidity: Optional[float] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ):
         """Persist one timestamped observation."""
         conn = sqlite3.connect(str(self.db_path))
@@ -101,9 +108,9 @@ class ReplayStore:
             (observation_ts, market_id, condition_id, yes_token_id, no_token_id,
              domain, category, resolution_criteria, resolution_rules_verified,
              resolved_outcome, resolved_ts, full_orderbook_depth_json,
-             trades_json, volume, liquidity)
+             trades_json, volume, liquidity, metadata_json)
             VALUES
-            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             observation_ts,
             market_id,
@@ -120,6 +127,7 @@ class ReplayStore:
             json.dumps(trades) if trades else None,
             volume,
             liquidity,
+            json.dumps(metadata) if metadata else '{}',
         ))
 
         conn.commit()
@@ -148,7 +156,7 @@ class ReplayStore:
             "SELECT id, observation_ts, market_id, condition_id, yes_token_id, "
             "no_token_id, domain, category, resolution_criteria, "
             "resolution_rules_verified, resolved_outcome, resolved_ts, "
-            "full_orderbook_depth_json, trades_json, volume, liquidity "
+            "full_orderbook_depth_json, trades_json, volume, liquidity, metadata_json "
             "FROM observations ORDER BY observation_ts ASC"
         )
         rows = c.fetchall()
@@ -158,11 +166,16 @@ class ReplayStore:
             "id", "observation_ts", "market_id", "condition_id", "yes_token_id",
             "no_token_id", "domain", "category", "resolution_criteria",
             "resolution_rules_verified", "resolved_outcome", "resolved_ts",
-            "full_orderbook_depth_json", "trades_json", "volume", "liquidity",
+            "full_orderbook_depth_json", "trades_json", "volume", "liquidity", "metadata_json",
         ]
 
         for row in rows:
             record = dict(zip(col_names, row))
+            meta_str = record.pop("metadata_json", "{}")
+            try:
+                record["metadata"] = json.loads(meta_str) if meta_str else {}
+            except (json.JSONDecodeError, TypeError):
+                record["metadata"] = {}
 
             # Enforce zero look-ahead leakage:
             # Strip resolved_outcome whenever resolved_ts > observation_ts
