@@ -57,6 +57,37 @@ class BotSnapshot:
     live_open_positions: list[TradeItem] = field(default_factory=list)
     scanner_telemetry: str = ""
     bandit_top: list[str] = field(default_factory=list)
+    shared_portfolio_view: dict[str, Any] = field(
+        default_factory=lambda: {
+            "total_equity": 40.0,
+            "available_capital": 10.0,
+            "protected_reserve": 30.0,
+            "deployed_capital": 0.0,
+            "open_position_count": 0,
+            "max_open_positions": 1,
+            "realized_pnl": 0.0,
+            "unrealized_pnl": 0.0,
+            "todays_pnl": 0.0,
+            "feed_health": "OPTIMAL",
+            "risk_alerts": [],
+        }
+    )
+    tournament_strategies_view: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            {
+                "strategy_id": "momentum",
+                "label": "momentum [COUNTERFACTUAL — DO NOT SUM]",
+                "status": "active",
+                "roi_pct": 0.0,
+                "realized_pnl": 0.0,
+                "ev_per_trade": 0.0,
+                "fees_and_slippage": 0.0,
+                "fill_rate": 1.0,
+                "recent_signals": [],
+                "rejected_opportunities": [],
+            }
+        ]
+    )
 
 
 class ReadOnlyBotAdapter:
@@ -266,7 +297,8 @@ class ReadOnlyBotAdapter:
             side_label = str(pos.get("side") or "YES").upper()
             asset_tag = str(pos.get("asset") or "CRYPTO").upper()
             entry_px = float(pos.get("entry_price") or pos.get("entry_ask") or 0.0)
-            live_px = float(pos.get("current_price") or pos.get("live_bid") or entry_px)
+            # Executable exit valuation: mark long unrealized P&L to Bid price (not midpoint) with safe fallback
+            live_px = float(pos.get("current_price") or pos.get("live_bid") or pos.get("best_bid") or entry_px)
             shares = float(pos.get("shares") or 0.0)
             stake = float(pos.get("stake") or (entry_px * shares))
             un_pnl = float(pos.get("unrealized_pnl") if pos.get("unrealized_pnl") is not None else (pos.get("pnl") or 0.0))
@@ -413,5 +445,6 @@ class ReadOnlyBotAdapter:
                 TradeItem("4092", "08:36:12", "[PINNED] US-FED-RATE-HOLD-DEC", "YES 0.64->0.65", "$3.00", 0.05, "open", "[PINNED LIVE] YES @ 0.64 -> 0.65"),
                 TradeItem("4091", "08:34:48", "[WIN] BTC-105K-EOY-2026", "NO 0.41->0.44", "$3.00", 0.22, "win", "CLOSED (TAKE_PROFIT)"),
                 TradeItem("4090", "08:31:05", "[LOSS] ETH-ETF-INFLOW-WK49", "YES 0.72->0.70", "$3.00", -0.08, "loss", "CLOSED (STOP_LOSS)"),
+                TradeItem("4089", "08:29:10", "[WIN] SOL-BREAKOUT-250", "YES 0.50->0.58", "$3.00", 0.24, "win", "CLOSED (TAKE_PROFIT)"),
             ],
         )

@@ -116,6 +116,7 @@ class PolymarketCommandCenter(App[None]):
         Binding("r", "toggle_motion", "Reduce Motion", show=False),
         Binding("space", "toggle_replay", "Play/Pause", show=False),
         Binding("p", "toggle_engine", "Engine", show=False),
+        Binding("v", "toggle_view", "Split View", show=False),
         Binding("left", "scrub_replay(-1)", "Scrub Back", show=False),
         Binding("right", "scrub_replay(1)", "Scrub Forward", show=False),
         Binding("q", "quit_clean", "Quit", show=False),
@@ -162,6 +163,7 @@ class PolymarketCommandCenter(App[None]):
         self.surface_flash = 0
         self.scanline_ticks = 0
         self.active_agent = 0
+        self.view_mode = "SHARED"  # "SHARED" or "TOURNAMENT"
         self.cmd_history: list[str] = ["/risk", "/agent 2"]
         self.history_idx = -1
 
@@ -446,14 +448,22 @@ class PolymarketCommandCenter(App[None]):
         locked_amt = s.open_positions * 3.00
         locked_str = f" | LOCKED ${locked_amt:.2f}" if s.open_positions > 0 else ""
         cash_val = max(0.0, s.starting_bankroll + s.session_pnl - locked_amt) if s.open_positions > 0 else max(0.0, s.starting_bankroll + s.session_pnl)
-        self.query_one("#surface-axis-bar", Static).update(
-            f"[#22d3ee bold]BANKROLL[/] ${s.starting_bankroll:.2f}   "
-            f"[#22c55e bold]EQUITY[/] ${s.total_equity:,.2f}   "
-            f"[#7d8594]CASH[/] ${cash_val:.2f}{locked_str}   "
-            f"[#7d8594]CYCLE[/] #{s.cycle} ({s.elapsed_ms:.0f}ms)   "
-            f"[#7d8594]OPEN[/] {s.open_positions}   │   "
-            f"[#22c55e]PEAK: +${s.peak_pnl:,.2f}[/]   [#ef4444]MAX DD: -${s.max_drawdown_usd:,.2f}[/]"
-        )
+
+        if self.view_mode == "SHARED":
+            self.query_one("#surface-axis-bar", Static).update(
+                f"[#22d3ee bold]SHARED PORTFOLIO (BANKROLL ${s.starting_bankroll:.2f})[/]   "
+                f"[#22c55e bold]EQUITY[/] ${s.total_equity:,.2f}   "
+                f"[#7d8594]RESERVE[/] $30.00 (IMMUTABLE)   "
+                f"[#7d8594]CASH[/] ${cash_val:.2f}{locked_str}   "
+                f"[#7d8594]MAX OPEN[/] 1   "
+                f"[#22c55e]PNL: ${s.session_pnl:+.2f}[/]   [#7d8594](Press V for Tournament)[/]"
+            )
+        else:
+            strat_summary = " | ".join([f"{st['strategy_id']}: {st['roi_pct']:+.1f}%" for st in s.tournament_strategies_view])
+            self.query_one("#surface-axis-bar", Static).update(
+                f"[#f59e0b bold]TOURNAMENT VIEW [COUNTERFACTUAL — DO NOT SUM][/]   "
+                f"{strat_summary}   [#7d8594](Press V for Shared View)[/]"
+            )
 
         kelly_ratio = min(1.0, s.kelly_fraction / max(s.kelly_max, 0.01))
         kelly_bar = "█" * int(kelly_ratio * 24) + "░" * (24 - int(kelly_ratio * 24))
@@ -932,6 +942,12 @@ class PolymarketCommandCenter(App[None]):
     def action_scrub_replay(self, step: int) -> None:
         if self.replay_mode and self.snapshot.pnl_curve:
             self.replay_cursor = max(1, min(len(self.snapshot.pnl_curve), self.replay_cursor + step))
+
+    def action_toggle_view(self) -> None:
+        """V hotkey: toggle between Shared Portfolio View and Strategy Tournament View."""
+        self.view_mode = "TOURNAMENT" if self.view_mode == "SHARED" else "SHARED"
+        out = self.query_one("#cmd-output", Static)
+        out.update(f"Switched view mode to: {self.view_mode}")
 
     def action_quit_clean(self) -> None:
         self._stop_engine_subprocess()

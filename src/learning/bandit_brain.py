@@ -1,10 +1,5 @@
 """
-BanditBrain — Thompson Sampling contextual bandit for Shadow Mode.
-
-Tracks per-arm performance across (strategy, category, price_bucket) triples,
-allocating trade priority and Kelly multiplier to the highest-E[PnL] arms.
-Automatically suspends any arm whose rolling 20-trade Profit Factor < 1.15.
-State persists to data/shadow/brain_state.json so learning survives sessions.
+BanditBrain — Thompson Sampling contextual bandit for Shadow Mode with Settled-Only Learning Guard.
 """
 
 from __future__ import annotations
@@ -13,6 +8,7 @@ import json
 import os
 import random
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -21,35 +17,22 @@ BRAIN_PATH = Path("data/shadow/brain_state.json")
 
 @dataclass
 class ArmStats:
-    """Per-arm Thompson Sampling statistics."""
-    alpha: float = 1.0   # Beta prior successes (wins)
-    beta: float = 1.0    # Beta prior failures (losses)
-    total_pnl: float = 0.0  # Cumulative net PnL in dollars
+    alpha: float = 1.0
+    beta: float = 1.0
+    total_pnl: float = 0.0
     num_trades: int = 0
-    pf_window: List[float] = field(default_factory=list)  # Rolling 20-trade PnL list
+    pf_window: List[float] = field(default_factory=list)
 
 
 class BanditBrain:
-    """Contextual bandit for allocating trades across strategy arms."""
-
     def __init__(self, brain_path: Path = BRAIN_PATH):
         self.brain_path = brain_path
         self.arms: Dict[str, ArmStats] = {}
         self._load()
-        # Seed the 3 Arena-winning strategies so Top Bandit Arms is never empty
-        # and order_flow is actively weighted from cycle 1.
         if not self.arms:
             self._seed_arena_winners()
 
     def _seed_arena_winners(self) -> None:
-        """Seed BanditBrain with the top 2 Arena strategies so they carry
-        initial weights from cycle 1 instead of starting cold.
-
-        order_flow is intentionally NOT seeded live — it enters at best_ask on
-        thin books and causes immediate mark-to-bid stop-outs. It stays out of
-        the live shadow loop until a passive entry model is proven.
-        """
-        # Arena results: #1 mean_reversion, #2 arbitrage.
         seed_data = {
             "mean_reversion": {"alpha": 8.14, "beta": 1.86, "total_pnl": 15.00, "num_trades": 10},
             "arbitrage":      {"alpha": 7.00, "beta": 3.00, "total_pnl": 10.00, "num_trades": 10},
@@ -68,7 +51,6 @@ class BanditBrain:
         self.save()
 
     def _load(self) -> None:
-        """Load brain state from disk if it exists."""
         if self.brain_path.exists():
             try:
                 with open(self.brain_path, "r") as f:
@@ -85,7 +67,6 @@ class BanditBrain:
                 self.arms = {}
 
     def save(self) -> None:
-        """Persist brain state to disk."""
         self.brain_path.parent.mkdir(parents=True, exist_ok=True)
         data = {}
         for arm_key, stats in self.arms.items():
@@ -94,7 +75,7 @@ class BanditBrain:
                 "beta": stats.beta,
                 "total_pnl": stats.total_pnl,
                 "num_trades": stats.num_trades,
-                "pf_window": stats.pf_window[-20:],  # Keep last 20 trades
+                "pf_window": stats.pf_window[-20:],
             }
         with open(self.brain_path, "w") as f:
             json.dump(data, f, indent=2)
@@ -103,7 +84,6 @@ class BanditBrain:
         return f"{strategy}|{category}|{price_bucket}"
 
     def sample(self, strategy: str, category: str, price_bucket: str) -> float:
-        """Sample Thompson Sampling score for an arm."""
         key = self._arm_key(strategy, category, price_bucket)
         stats = self.arms.get(key)
         if stats is None:
@@ -118,8 +98,31 @@ class BanditBrain:
         price_bucket: str,
         pnl: float,
     ) -> None:
-        """Record a trade outcome and update arm statistics."""
-        key = self._arm_key(strategy, category, price_bucket)
+        self.update_from_settlement(strategy, {
+            "category": category,
+            "price_bucket": price_bucket,
+            "net_realized_pnl": pnl,
+            "status": "settled",
+            "timestamp": datetime.now(timezone.utc).isoformat()
+        })
+
+    def update_from_settlement(self, arm_or_strategy_id: str, trade_record: dict) -> None:
+        """
+        Settled-Only Online Learning Guard:
+        REJECTS updates from open, unsettled, or missing-timestamp trades.
+        Updates weights ONLY from valid, timestamped, settled observations with net realized P&L.
+        """
+        status = trade_record.get("status", "").lower()
+        timestamp = trade_record.get("timestamp")
+        pnl = trade_record.get("net_realized_pnl")
+
+        if status not in ("settled", "closed") or not timestamp or pnl is None:
+            return
+
+        category = trade_record.get("category", "crypto")
+        price_bucket = trade_record.get("price_bucket", "0.30-0.50")
+
+        key = self._arm_key(arm_or_strategy_id, category, price_bucket)
         stats = self.arms.get(key)
         if stats is None:
             stats = ArmStats()
@@ -131,7 +134,6 @@ class BanditBrain:
         if len(stats.pf_window) > 20:
             stats.pf_window = stats.pf_window[-20:]
 
-        # Update Beta parameters based on PnL sign
         if pnl > 0:
             stats.alpha += 1.0
         else:
@@ -140,36 +142,25 @@ class BanditBrain:
         self.save()
 
     def get_allocation_multiplier(self, strategy: str, category: str, price_bucket: str) -> float:
-        """Get Kelly multiplier for an arm (0.0 if suspended).
-
-        arbitrage and mean_reversion are the Arena-winning strategies and must
-        never be fully suspended — always keep a minimum exploration weight
-        >= 0.25 so the bot never deadlocks into 0 trades.
-        """
         key = self._arm_key(strategy, category, price_bucket)
         stats = self.arms.get(key)
         if stats is None:
             return 1.0
 
-        # Protect the three winning Arena strategies from permanent suspension.
         if strategy in ("arbitrage", "mean_reversion", "order_flow"):
             return max(0.25, self._kelly_multiplier(stats))
 
-        # Check suspension: rolling 20-trade Profit Factor < 1.15
         if len(stats.pf_window) >= 20:
-            wins = sum(1 for p in stats.pf_window if p > 0)
-            losses = sum(1 for p in stats.pf_window if p < 0)
             gross_profit = sum(p for p in stats.pf_window if p > 0)
             gross_loss = abs(sum(p for p in stats.pf_window if p < 0))
             if gross_loss > 0:
                 pf = gross_profit / gross_loss
                 if pf < 1.15:
-                    return 0.0  # Suspended
+                    return 0.0
 
         return self._kelly_multiplier(stats)
 
     def _kelly_multiplier(self, stats: ArmStats) -> float:
-        """Kelly multiplier based on posterior mean win rate."""
         total = stats.alpha + stats.beta
         if total == 0:
             return 1.0
@@ -177,7 +168,6 @@ class BanditBrain:
         return win_rate
 
     def get_suspended_arms(self) -> List[Tuple[str, float]]:
-        """Return list of (arm_key, pf) for suspended arms."""
         suspended = []
         for key, stats in self.arms.items():
             if len(stats.pf_window) >= 20:
@@ -190,7 +180,6 @@ class BanditBrain:
         return suspended
 
     def get_top_arms(self, n: int = 5) -> List[Tuple[str, float]]:
-        """Return top N arms by expected win rate."""
         scored = []
         for key, stats in self.arms.items():
             total = stats.alpha + stats.beta
