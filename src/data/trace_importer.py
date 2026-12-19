@@ -35,17 +35,29 @@ from typing import Any, Dict, List, Optional
 from src.data.replay_store import ReplayStore
 
 
+_CRYPTO_UPDOWN_KEYWORDS = ("up or down", "dip to", "above", "below")
+_CRYPTO_TICKERS = ("bitcoin", "ethereum", "solana", "xrp", "doge", "btc", "eth", "sol", "crypto")
+
+
 def _determine_domain(market_id: str, question: str, domain: Optional[str] = None) -> str:
-    """Determine domain from market_id and question text."""
+    """Determine domain from market_id and question text.
+
+    Always returns either "crypto_updown" or "event_yesno".
+    - Map "crypto_math" (Schema B crypto_training.jsonl) -> "event_yesno"
+    - Recognize "up or down" + full asset names/tickers -> "crypto_updown"
+    """
     if domain:
-        return domain
-    mid_lower = market_id.lower()
+        lower_domain = domain.lower()
+        if lower_domain in ("crypto_math",):
+            return "event_yesno"
+        return lower_domain if lower_domain in ("crypto_updown", "event_yesno") else "event_yesno"
+
     q_lower = question.lower()
-    # crypto_updown keywords
-    if any(kw in q_lower for kw in ["up or down", "dip to", "above", "below"]):
-        if "btc" in q_lower or "eth" in q_lower or "sol" in q_lower or "crypto" in q_lower:
+
+    if any(kw in q_lower for kw in _CRYPTO_UPDOWN_KEYWORDS):
+        if any(ticker in q_lower for ticker in _CRYPTO_TICKERS):
             return "crypto_updown"
-    # event_yesno default
+
     return "event_yesno"
 
 
@@ -120,7 +132,8 @@ def import_clob_snapshot_trace(jsonl_path: str, store: ReplayStore) -> Dict[str,
             else:
                 final_market_id = market_id
 
-            domain = _determine_domain(final_market_id, question, record.get("domain"))
+            # Schema A (clob_snapshot_trace): force domain="crypto_updown"
+            domain = "crypto_updown"
             category = _determine_category(question, asset, domain)
 
             ts = record.get("ts", "")
@@ -201,10 +214,8 @@ def import_crypto_training_jsonl(jsonl_path: str, store: ReplayStore) -> Dict[st
                 skipped += 1
                 continue
 
-            domain = record.get("domain", "event_yesno")
-            if domain != "event_yesno" and domain is not None:
-                pass
-
+            # Schema B (crypto_training.jsonl): force domain="event_yesno"
+            domain = "event_yesno"
             category = "crypto"
 
             timestamp = record.get("timestamp", 0)
@@ -227,6 +238,12 @@ def import_crypto_training_jsonl(jsonl_path: str, store: ReplayStore) -> Dict[st
                 "imbalance": float(record.get("imbalance", 0.0)),
                 "mc_p_win": float(record.get("mc_p_win", 0.0)),
             }
+
+            # Only retain fields explicitly present in the source row (never fabricate).
+            if record.get("spread") is not None:
+                metadata["spread"] = float(record.get("spread"))
+            if record.get("side") is not None:
+                metadata["side"] = record.get("side")
 
             resolution_rules_verified = False
 
@@ -264,6 +281,7 @@ def import_crypto_training_jsonl(jsonl_path: str, store: ReplayStore) -> Dict[st
                 trades=trades,
                 volume=volume,
                 liquidity=liquidity,
+                metadata=metadata,
             )
             imported += 1
 

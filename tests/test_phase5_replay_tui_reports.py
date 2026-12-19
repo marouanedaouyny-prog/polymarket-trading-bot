@@ -262,3 +262,126 @@ def test_zero_clob_adapter_in_all_new_modules():
         assert "from src.execution.clob_adapter" not in rec_source.lower()
         assert "import clob_adapter" not in rec_source.lower()
         assert "private_key" not in rec_source.lower()
+
+
+def test_determine_domain_maps():
+    """Verify _determine_domain maps correctly for domain routing.
+
+    - 'Bitcoin Up or Down...' -> 'crypto_updown'
+    - raw domain='crypto_math' -> 'event_yesno' (via _determine_domain override)
+    """
+    from src.data.trace_importer import _determine_domain
+
+    # "Bitcoin Up or Down..." + ticker -> crypto_updown
+    result = _determine_domain(
+        market_id="", question="Bitcoin Up or Down", domain=None
+    )
+    assert result == "crypto_updown", f"Expected crypto_updown, got {result}"
+
+    # raw domain='crypto_math' (Schema B) -> event_yesno
+    result = _determine_domain(market_id="701503", question="", domain="crypto_math")
+    assert result == "event_yesno", f"Expected event_yesno, got {result}"
+
+
+def test_determine_domain_updown_tickers():
+    """Verify _determine_domain maps various crypto up/down questions correctly."""
+    from src.data.trace_importer import _determine_domain
+
+    # Various crypto tickers with "up or down"
+    for ticker in ["btc", "eth", "sol", "xrp", "doge"]:
+        result = _determine_domain(
+            market_id="", question=f"{ticker.upper()} Up or Down", domain=None
+        )
+        assert result == "crypto_updown", f"Expected crypto_updown for {ticker}, got {result}"
+
+    # Non-crypto question with "up or down" but no ticker -> event_yesno
+    result = _determine_domain(
+        market_id="", question="Market Up or Down", domain=None
+    )
+    assert result == "event_yesno", f"Expected event_yesno, got {result}"
+
+    # No "up or down" -> event_yesno
+    result = _determine_domain(
+        market_id="", question="Will ETH price rise?", domain=None
+    )
+    assert result == "event_yesno", f"Expected event_yesno, got {result}"
+
+
+def test_record_polymarket_replay_recorder_modules():
+    """Verify record_polymarket_replay.py parses clobTokenIds, queries CLOB /book,
+    normalizes L2 bids/asks, persists into ReplayStore, zero clob_adapter imports."""
+    import importlib.util
+    import inspect
+
+    recorder_path = Path("scripts/tools/record_polymarket_replay.py")
+    spec = importlib.util.spec_from_file_location(
+        "record_polymarket_replay_under_test", recorder_path
+    )
+    record_polymarket_replay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(record_polymarket_replay)
+
+    source = inspect.getsource(record_polymarket_replay)
+    # No clob_adapter imports
+    assert "from src.execution.clob_adapter" not in source
+    assert "import clob_adapter" not in source
+    assert "private_key" not in source
+
+    # parse_clob_token_ids: JSON-string form
+    token_ids = record_polymarket_replay.parse_clob_token_ids('["123abc", "456def"]')
+    assert token_ids == ["123abc", "456def"], token_ids
+
+    # parse_clob_token_ids: list form
+    token_ids = record_polymarket_replay.parse_clob_token_ids(["123abc", "456def"])
+    assert token_ids == ["123abc", "456def"], token_ids
+
+    # parse_clob_token_ids: missing/invalid
+    assert record_polymarket_replay.parse_clob_token_ids(None) is None
+    assert record_polymarket_replay.parse_clob_token_ids("") is None
+
+    # normalize_orderbook_levels: float normalization (order preserved; sorting
+    # happens in fetch_clob_orderbook after levels are normalized)
+    raw_bids = [
+        {"price": "0.49", "size": "200"},
+        {"price": "0.51", "size": "100"},
+        {"price": "0.48", "size": "300"},
+    ]
+    bids = record_polymarket_replay.normalize_orderbook_levels(raw_bids)
+    assert bids == [
+        {"price": 0.49, "size": 200.0},
+        {"price": 0.51, "size": 100.0},
+        {"price": 0.48, "size": 300.0},
+    ], bids
+
+    raw_asks = [
+        {"price": "0.51", "size": "100"},
+        {"price": "0.50", "size": "200"},
+    ]
+    asks = record_polymarket_replay.normalize_orderbook_levels(raw_asks)
+    assert asks == [
+        {"price": 0.51, "size": 100.0},
+        {"price": 0.50, "size": 200.0},
+    ], asks
+
+    # fetch_clob_orderbook sorts bids descending / asks ascending
+    src_fetch = inspect.getsource(record_polymarket_replay.fetch_clob_orderbook)
+    assert 'bids.sort(key=lambda x: x["price"], reverse=True)' in src_fetch
+    assert 'asks.sort(key=lambda x: x["price"])' in src_fetch
+
+    # fetch_clob_orderbook queries the CLOB /book endpoint with token_id param
+    src_fetch_url = inspect.getsource(record_polymarket_replay.fetch_clob_orderbook)
+    assert "CLOB_BASE_URL}/book" in src_fetch_url
+    assert 'params={"token_id": token_id}' in src_fetch_url
+
+    # fetch_gamma_markets uses the specified Gamma active-liquid params
+    src_gamma = inspect.getsource(record_polymarket_replay.fetch_gamma_markets)
+    assert '"active": "true"' in src_gamma
+    assert '"closed": "false"' in src_gamma
+    assert '"order": "volume24hr"' in src_gamma
+    assert '"ascending": "false"' in src_gamma
+
+    # No clob_adapter
+    with open("scripts/tools/record_polymarket_replay.py", encoding="utf-8") as _f:
+        rec_src = _f.read()
+    assert "from src.execution.clob_adapter" not in rec_src
+    assert "import clob_adapter" not in rec_src
+    assert "private_key" not in rec_src

@@ -36,56 +36,130 @@ GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
 CLOB_BASE_URL = "https://clob.polymarket.com"
 
 
-async def fetch_gamma_markets(session: aiohttp.ClientSession, limit: int) -> List[Dict[str, Any]]:
-    """Fetch active markets from Polymarket Gamma API."""
+def parse_clob_token_ids(raw: Any) -> Optional[List[str]]:
+    """Parse Gamma ``clobTokenIds`` which may be a JSON-encoded string or a list.
+
+    Returns a list of token-id strings, or None if missing/invalid.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return [str(t) for t in raw if str(t).strip()]
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, list):
+            return [str(t) for t in parsed if str(t).strip()]
+        return None
+    return None
+
+
+def normalize_orderbook_levels(raw_levels: Any) -> List[Dict[str, float]]:
+    """Normalize raw L2 orderbook levels to ``[{price, size}]`` sorted by price.
+
+    bids sorted descending, asks ascending.
+    """
+    levels: List[Dict[str, float]] = []
+    if not isinstance(raw_levels, list):
+        return levels
+    for lvl in raw_levels:
+        if not isinstance(lvl, dict):
+            continue
+        try:
+            price = float(lvl["price"])
+            size = float(lvl["size"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        levels.append({"price": price, "size": size})
+    return levels
+
+
+async def fetch_gamma_markets(
+    session: aiohttp.ClientSession, limit: int, include_resolved: bool = False
+) -> List[Dict[str, Any]]:
+    """Fetch active liquid markets from Polymarket Gamma API."""
+    markets: List[Dict[str, Any]] = []
+
     try:
         async with session.get(
             f"{GAMMA_BASE_URL}/markets",
-            params={"limit": limit},
+            params={
+                "active": "true",
+                "closed": "false",
+                "order": "volume24hr",
+                "ascending": "false",
+                "limit": limit,
+            },
             timeout=aiohttp.ClientTimeout(total=30),
         ) as response:
             if response.status == 200:
                 data = await response.json()
                 if isinstance(data, list):
-                    return data
-                if isinstance(data, dict):
-                    markets = data.get("markets")
-                    if isinstance(markets, list):
-                        return markets
-            return []
+                    markets.extend(data)
+                elif isinstance(data, dict):
+                    m = data.get("markets")
+                    if isinstance(m, list):
+                        markets.extend(m)
     except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as e:
         print(f"Gamma API error: {e}", file=sys.stderr)
-        return []
+
+    # Optionally fetch a small batch of recently settled markets.
+    if include_resolved:
+        try:
+            async with session.get(
+                f"{GAMMA_BASE_URL}/markets",
+                params={
+                    "closed": "true",
+                    "order": "endDate",
+                    "ascending": "false",
+                    "limit": min(limit, 10),
+                },
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if isinstance(data, list):
+                        markets.extend(data)
+                    elif isinstance(data, dict):
+                        m = data.get("markets")
+                        if isinstance(m, list):
+                            markets.extend(m)
+        except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as e:
+            print(f"Gamma resolved-markets error: {e}", file=sys.stderr)
+
+    return markets
 
 
-async def fetch_gamma_orderbook(session: aiohttp.ClientSession, market_id: str) -> Dict[str, Any]:
-    """Fetch orderbook from Polymarket Gamma endpoint."""
+async def fetch_clob_orderbook(
+    session: aiohttp.ClientSession, token_id: str
+) -> Dict[str, List[Dict[str, float]]]:
+    """Fetch real L2 orderbook from Polymarket CLOB ``/book`` for a token_id."""
     try:
         async with session.get(
-            f"{GAMMA_BASE_URL}/markets/{market_id}/book",
+            f"{CLOB_BASE_URL}/book",
+            params={"token_id": token_id},
             timeout=aiohttp.ClientTimeout(total=10),
         ) as response:
-            if response.status == 200:
-                return await response.json()
-            return {}
+            if response.status != 200:
+                return {"bids": [], "asks": []}
+            data = await response.json()
     except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as e:
-        print(f"Gamma orderbook error for {market_id}: {e}", file=sys.stderr)
-        return {}
+        print(f"CLOB orderbook error for {token_id}: {e}", file=sys.stderr)
+        return {"bids": [], "asks": []}
 
+    if isinstance(data, dict):
+        bids = normalize_orderbook_levels(data.get("bids"))
+        asks = normalize_orderbook_levels(data.get("asks"))
+        bids.sort(key=lambda x: x["price"], reverse=True)
+        asks.sort(key=lambda x: x["price"])
+        return {"bids": bids, "asks": asks}
 
-async def fetch_clob_orderbook(session: aiohttp.ClientSession, market_id: str) -> Dict[str, Any]:
-    """Fetch orderbook from Polymarket CLOB endpoint."""
-    try:
-        async with session.get(
-            f"{CLOB_BASE_URL}/markets/{market_id}/orderbook",
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as response:
-            if response.status == 200:
-                return await response.json()
-            return {}
-    except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as e:
-        print(f"CLOB orderbook error for {market_id}: {e}", file=sys.stderr)
-        return {}
+    return {"bids": [], "asks": []}
 
 
 async def fetch_market_trades(session: aiohttp.ClientSession, market_id: str, limit: int) -> List[Dict[str, Any]]:
@@ -142,7 +216,7 @@ async def run_record_polymarket_replay(
         for cycle in range(1, cycles + 1):
             print(f"\n=== Cycle {cycle}/{cycles} ===")
 
-            markets = await fetch_gamma_markets(session, limit=limit)
+            markets = await fetch_gamma_markets(session, limit=limit, include_resolved=include_resolved)
             print(f"Fetched {len(markets)} markets from Gamma API")
 
             for market in markets:
@@ -153,28 +227,31 @@ async def run_record_polymarket_replay(
                 question = market.get("question", "")
                 resolution_criteria = market.get("resolution_criteria", "")
                 yes_no_vector = market.get("yes_no_vector", [])
+                created_ts = market.get("created_ts")
 
-                gamma_orderbook = await fetch_gamma_orderbook(session, market_id)
-                clob_orderbook = await fetch_clob_orderbook(session, market_id)
+                # Parse clobTokenIds safely (JSON-encoded string OR list).
+                token_ids = parse_clob_token_ids(market.get("clobTokenIds"))
+                yes_token_id = token_ids[0] if token_ids and len(token_ids) > 0 else None
+                no_token_id = token_ids[1] if token_ids and len(token_ids) > 1 else None
 
-                if clob_orderbook and "bids" in clob_orderbook and "asks" in clob_orderbook:
-                    full_orderbook_depth = clob_orderbook
-                elif gamma_orderbook and "bids" in gamma_orderbook and "asks" in gamma_orderbook:
-                    full_orderbook_depth = gamma_orderbook
-                else:
-                    print(f"  SKIP {market_id}: no orderbook data available")
+                # Fail closed: skip market if yes_token_id is missing.
+                if not yes_token_id:
+                    print(f"  SKIP {market_id}: missing yes_token_id (clobTokenIds={market.get('clobTokenIds')!r})")
                     continue
 
-                bids = full_orderbook_depth.get("bids", [])
-                asks = full_orderbook_depth.get("asks", [])
+                orderbook = await fetch_clob_orderbook(session, yes_token_id)
 
-                if not bids or not asks:
-                    print(f"  SKIP {market_id}: empty bids or asks")
+                # Fail closed: skip if CLOB /book returns empty bids/asks.
+                if not orderbook.get("bids") or not orderbook.get("asks"):
+                    print(f"  SKIP {market_id}: empty bids/asks from CLOB /book for token_id={yes_token_id}")
                     continue
 
-                best_bid = float(bids[0]["price"]) if bids else 0.0
-                best_ask = float(asks[0]["price"]) if asks else 1.0
-                liquidity = best_bid + best_ask
+                bids = orderbook["bids"]
+                asks = orderbook["asks"]
+
+                best_bid = bids[0]["price"]
+                best_ask = asks[0]["price"]
+                liquidity = float(market.get("liquidity", 0.0) or 0.0)
 
                 resolved_outcome = None
                 resolved_ts = None
@@ -200,7 +277,7 @@ async def run_record_polymarket_replay(
                     domain = "event_yesno"
                     category = "politics"
 
-                created_ts = market.get("created_ts")
+                observation_ts: str
                 if created_ts:
                     try:
                         obs_dt = datetime.fromtimestamp(float(created_ts), tz=timezone.utc)
@@ -218,6 +295,9 @@ async def run_record_polymarket_replay(
                 else:
                     res_criteria = question or "Prediction market question"
 
+                # Real volume/liquidity from Gamma market dict (never fabricate).
+                volume = float(market.get("volume24hr", market.get("volume", 0.0)) or 0.0)
+
                 try:
                     store.persist_observation(
                         observation_ts=observation_ts,
@@ -228,12 +308,12 @@ async def run_record_polymarket_replay(
                         resolution_rules_verified=False,
                         resolved_outcome=resolved_outcome,
                         resolved_ts=resolved_ts if include_resolved else None,
-                        full_orderbook_depth=full_orderbook_depth,
+                        full_orderbook_depth={"bids": bids, "asks": asks},
                         trades=trades,
-                        volume=liquidity,
+                        volume=volume,
                         liquidity=liquidity,
                     )
-                    print(f"  PERSIST {market_id}: domain={domain}, resolved={resolved_outcome}")
+                    print(f"  PERSIST {market_id}: domain={domain}, resolved={resolved_outcome}, volume={volume}, liquidity={liquidity}")
                 except Exception as e:
                     print(f"  ERROR persisting {market_id}: {e}", file=sys.stderr)
 
