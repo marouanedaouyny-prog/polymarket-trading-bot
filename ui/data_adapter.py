@@ -57,6 +57,37 @@ class BotSnapshot:
     live_open_positions: list[TradeItem] = field(default_factory=list)
     scanner_telemetry: str = ""
     bandit_top: list[str] = field(default_factory=list)
+    shared_portfolio_view: dict[str, Any] = field(
+        default_factory=lambda: {
+            "total_equity": 40.0,
+            "available_capital": 10.0,
+            "protected_reserve": 30.0,
+            "deployed_capital": 0.0,
+            "open_position_count": 0,
+            "max_open_positions": 1,
+            "realized_pnl": 0.0,
+            "unrealized_pnl": 0.0,
+            "todays_pnl": 0.0,
+            "feed_health": "OPTIMAL",
+            "risk_alerts": [],
+        }
+    )
+    tournament_strategies_view: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            {
+                "strategy_id": "momentum",
+                "label": "momentum [COUNTERFACTUAL — DO NOT SUM]",
+                "status": "active",
+                "roi_pct": 0.0,
+                "realized_pnl": 0.0,
+                "ev_per_trade": 0.0,
+                "fees_and_slippage": 0.0,
+                "fill_rate": 1.0,
+                "recent_signals": [],
+                "rejected_opportunities": [],
+            }
+        ]
+    )
 
 
 class ReadOnlyBotAdapter:

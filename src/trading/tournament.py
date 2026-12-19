@@ -25,6 +25,10 @@ class AccountState:
     realized_pnl: float = 0.0
     unrealized_pnl: float = 0.0
     positions: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    default_stake_usd: float = 3.0
+    max_stake_usd: float = 5.0
+    min_market_order_usd: float = 1.0
+    min_limit_order_shares: float = 5.0
 
     @property
     def equity(self) -> float:
@@ -58,8 +62,22 @@ class IsolatedStrategyAccount:
         orderbook: Optional[Dict[str, Any]],
         category: str = "crypto",
         is_maker: bool = False,
+        order_type: str = "limit",
     ) -> Dict[str, Any]:
         """Simulate order execution within strict account invariant boundaries ($30 reserve untouchable, max $10 deployed)."""
+        side_l = str(side).lower()
+        order_type = str(order_type).lower()
+
+        if order_type == "market" and (shares * price) < self.state.min_market_order_usd:
+            return {"fill_status": "unfilled", "shares": 0.0, "reason": "market order below min_market_order_usd ($1.0)"}
+        if order_type != "market" and shares < self.state.min_limit_order_shares:
+            return {"fill_status": "unfilled", "shares": 0.0, "reason": "limit order shares below min_limit_order_shares (5.0)"}
+
+        stake = shares * price
+        if stake > self.state.max_stake_usd:
+            stake = self.state.max_stake_usd
+            shares = stake / price
+
         available_deployable = self.state.cash - self.state.protected_reserve
         if available_deployable <= 0 or self.state.deployed >= self.state.max_deployed:
             return {
@@ -68,7 +86,6 @@ class IsolatedStrategyAccount:
                 "reason": "account reserve limit or max deployed limit reached",
             }
 
-        stake = shares * price
         if stake > available_deployable or (self.state.deployed + stake) > self.state.max_deployed:
             max_stake = min(available_deployable, self.state.max_deployed - self.state.deployed)
             if max_stake <= 0:
@@ -78,12 +95,14 @@ class IsolatedStrategyAccount:
         res = self.engine.execute_order(
             order_id=f"{self.strategy_id}-{market_id}",
             market_id=market_id,
-            side=side,
+            side=side_l,
             shares=shares,
             limit_price=price,
             orderbook=orderbook,
             category=category,
             is_maker=is_maker,
+            order_type=order_type,
+            strategy_id=self.strategy_id,
         )
 
         if res["fill_status"] in ("filled", "partial"):
@@ -95,10 +114,11 @@ class IsolatedStrategyAccount:
             self.state.cash -= actual_cost
             self.state.deployed += executed_shares * res["entry_price"]
             self.state.positions[market_id] = {
-                "side": side,
+                "side": side_l,
                 "shares": executed_shares,
                 "entry_price": res["entry_price"],
                 "category": category,
+                "entry_fee": res["entry_fee"],
             }
 
         self._log_ledger(res)
@@ -112,13 +132,37 @@ class IsolatedStrategyAccount:
         shares = pos["shares"]
         entry_price = pos["entry_price"]
         side = pos["side"].lower()
+        category = pos.get("category", "crypto")
+        entry_fee = pos.get("entry_fee", 0.0)
+        entry_cost = shares * entry_price + entry_fee
 
-        pnl = (exit_price - entry_price) * shares if side == "buy" else (entry_price - exit_price) * shares
-        returned_cash = shares * exit_price + pnl
-        self.state.cash += max(0.0, returned_cash)
+        exit_fee = FeeCalculator.fee(shares, exit_price, category, is_maker=False)
+        proceeds = max(0.0, shares * exit_price - exit_fee) if side == "buy" else max(0.0, shares * (1.0 - exit_price) - exit_fee)
+        pnl = proceeds - entry_cost
+
+        self.state.cash += proceeds
         self.state.deployed = max(0.0, self.state.deployed - (shares * entry_price))
         self.state.realized_pnl += pnl
         return pnl
+
+    def mark_to_market(self, orderbook: Optional[Dict[str, Any]]) -> None:
+        """Update unrealized_pnl for open BUY positions using best Bid."""
+        if not self.state.positions:
+            self.state.unrealized_pnl = 0.0
+            return
+        if not orderbook or not orderbook.get("bids"):
+            return
+        best_bid = max(float(l["price"]) for l in orderbook["bids"])
+        unrealized = 0.0
+        for pos in self.state.positions.values():
+            shares = pos["shares"]
+            entry_price = pos["entry_price"]
+            side = pos["side"].lower()
+            if side == "buy":
+                unrealized += (best_bid - entry_price) * shares
+            else:
+                unrealized += (entry_price - best_bid) * shares
+        self.state.unrealized_pnl = unrealized
 
 
 class StrategyTournament:
@@ -172,16 +216,37 @@ class SharedPortfolioAllocator:
             shares = float(sig.get("shares", 5.0))
             category = sig.get("category", "crypto")
             model_prob = float(sig.get("model_probability", price))
+            order_type = str(sig.get("order_type", "limit")).lower()
 
-            fee = FeeCalculator.fee(shares, price, category, is_maker=False)
-            net_ev = (model_prob - price) * shares - fee
+            if order_type == "market" and (shares * price) < self.state.min_market_order_usd:
+                rejection_reasons[sid] = "market order below min_market_order_usd ($1.0)"
+                continue
+            if order_type != "market" and shares < self.state.min_limit_order_shares:
+                rejection_reasons[sid] = "limit order shares below min_limit_order_shares (5.0)"
+                continue
+
+            stake = shares * price
+            if stake > self.state.max_stake_usd:
+                stake = self.state.max_stake_usd
+                shares = stake / price
+
+            exec_price = price
+            if orderbook:
+                if side.lower() == "buy" and orderbook.get("asks"):
+                    exec_price = min(float(l["price"]) for l in orderbook["asks"])
+                elif side.lower() == "sell" and orderbook.get("bids"):
+                    exec_price = max(float(l["price"]) for l in orderbook["bids"])
+
+            est_fee = FeeCalculator.fee(shares, exec_price, category, is_maker=False)
+            est_slippage = exec_price * (self.engine.default_slippage_bps / 10000.0)
+            net_ev = (model_prob - exec_price) * shares - est_fee - est_slippage
             if net_ev <= 0:
                 rejection_reasons[sid] = f"negative or zero net EV: {net_ev:.4f}"
                 continue
 
+            actual_cost = shares * exec_price + est_fee + est_slippage
             available_deployable = self.state.cash - self.state.protected_reserve
-            stake = shares * price
-            if available_deployable <= 0 or stake > available_deployable or (self.state.deployed + stake) > self.state.max_deployed:
+            if available_deployable <= 0 or actual_cost > available_deployable or (self.state.deployed + (shares * exec_price)) > self.state.max_deployed:
                 rejection_reasons[sid] = "breaches protected reserve ($30) or max deployed ($10)"
                 continue
 
@@ -204,6 +269,20 @@ class SharedPortfolioAllocator:
         shares = float(sig.get("shares", 5.0))
         price = float(sig.get("price", 0.5))
         category = sig.get("category", "crypto")
+        order_type = str(sig.get("order_type", "limit")).lower()
+
+        stake = shares * price
+        if stake > self.state.max_stake_usd:
+            shares = self.state.max_stake_usd / price
+
+        test_exec_price = price
+        if orderbook:
+            if side.lower() == "buy" and orderbook.get("asks"):
+                test_exec_price = min(float(l["price"]) for l in orderbook["asks"])
+        test_fee = FeeCalculator.fee(shares, test_exec_price, category, is_maker=False)
+        test_cost = shares * test_exec_price + test_fee
+        if test_cost > (self.state.cash - self.state.protected_reserve):
+            return {"status": "NO TRADE", "rejection_reasons": {sid: "cash would breach protected reserve"}}
 
         res = self.engine.execute_order(
             order_id=f"shared-{market_id}",
@@ -214,11 +293,16 @@ class SharedPortfolioAllocator:
             orderbook=orderbook,
             category=category,
             is_maker=False,
+            order_type=order_type,
+            strategy_id=sid,
         )
 
         if res["fill_status"] in ("filled", "partial"):
             executed_shares = res["shares"]
             actual_cost = executed_shares * res["entry_price"] + res["entry_fee"]
+            if actual_cost > self.state.cash - self.state.protected_reserve:
+                return {"status": "NO TRADE", "rejection_reasons": {sid: "cash would breach protected reserve"}}
+
             self.state.cash -= actual_cost
             self.state.deployed += executed_shares * res["entry_price"]
             self.open_position = {
@@ -228,6 +312,7 @@ class SharedPortfolioAllocator:
                 "entry_price": res["entry_price"],
                 "side": side,
                 "category": category,
+                "entry_fee": res["entry_fee"],
             }
             return {
                 "status": "TRADED",
@@ -248,10 +333,32 @@ class SharedPortfolioAllocator:
         self.open_position = None
         shares = pos["shares"]
         entry_price = pos["entry_price"]
+        entry_fee = pos.get("entry_fee", 0.0)
+        category = pos.get("category", "crypto")
         side = pos["side"].lower()
-        pnl = (exit_price - entry_price) * shares if side == "buy" else (entry_price - exit_price) * shares
-        returned_cash = shares * exit_price + pnl
-        self.state.cash += max(0.0, returned_cash)
+        entry_cost = shares * entry_price + entry_fee
+
+        exit_fee = FeeCalculator.fee(shares, exit_price, category, is_maker=False)
+        proceeds = max(0.0, shares * exit_price - exit_fee) if side == "buy" else max(0.0, shares * (1.0 - exit_price) - exit_fee)
+        pnl = proceeds - entry_cost
+
+        self.state.cash += proceeds
         self.state.deployed = max(0.0, self.state.deployed - (shares * entry_price))
         self.state.realized_pnl += pnl
         return pnl
+
+    def mark_to_market(self, orderbook: Optional[Dict[str, Any]]) -> None:
+        """Update unrealized_pnl for open BUY positions using best Bid."""
+        if not self.open_position:
+            self.state.unrealized_pnl = 0.0
+            return
+        if not orderbook or not orderbook.get("bids"):
+            return
+        best_bid = max(float(l["price"]) for l in orderbook["bids"])
+        entry_price = self.open_position["entry_price"]
+        shares = self.open_position["shares"]
+        side = self.open_position["side"].lower()
+        if side == "buy":
+            self.state.unrealized_pnl = (best_bid - entry_price) * shares
+        else:
+            self.state.unrealized_pnl = (entry_price - best_bid) * shares
