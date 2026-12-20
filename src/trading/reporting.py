@@ -30,6 +30,101 @@ from src.trading.evaluation import (
 from src.trading.strategies import MarketSnapshot, Action
 
 
+def evaluate_oos_verdict(report: Dict[str, Any], min_settled_trades: int = 30) -> Dict[str, Any]:
+    """
+    Pure fail-closed out-of-sample edge verdict evaluator.
+    Evaluates System B and each System A strategy independently against baselines.
+    """
+    baselines = report.get("baselines", {})
+    no_trade_pnl = baselines.get("NoTradeBaseline", {}).get("net_realized_pnl", 0.0)
+    market_implied_pnl = baselines.get("MarketImpliedBaseline", {}).get("net_realized_pnl", 0.0)
+
+    evaluations = {}
+
+    # Evaluate System B (Shared Portfolio)
+    shared_portfolio = report.get("shared_portfolio", {})
+    shared_metrics = shared_portfolio.get("metrics", shared_portfolio)
+    evaluations["shared_portfolio"] = _evaluate_entity_metrics(shared_metrics, no_trade_pnl, market_implied_pnl, min_settled_trades)
+
+    # Evaluate System A strategies independently
+    tournament_strategies = report.get("tournament_strategies", {})
+    strat_metrics_map = tournament_strategies.get("metrics_by_strategy", tournament_strategies)
+    strat_evals = {}
+    for sid, m in strat_metrics_map.items():
+        if sid in ("description",):
+            continue
+        if isinstance(m, dict):
+            strat_evals[sid] = _evaluate_entity_metrics(m, no_trade_pnl, market_implied_pnl, min_settled_trades)
+    evaluations["tournament_strategies"] = strat_evals
+
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "min_settled_trades": min_settled_trades,
+        "baselines": {
+            "NoTrade_PnL": no_trade_pnl,
+            "MarketImplied_PnL": market_implied_pnl,
+        },
+        "evaluations": evaluations,
+        "live_trading_enabled": False,
+    }
+
+
+def _evaluate_entity_metrics(metrics: Dict[str, Any], no_trade_pnl: float, market_implied_pnl: float, min_settled: int) -> Dict[str, Any]:
+    trade_count = int(metrics.get("trade_count", 0))
+    pnl = float(metrics.get("net_realized_pnl", metrics.get("pnl", 0.0)))
+    pf = float(metrics.get("profit_factor", 0.0))
+    dd = float(metrics.get("max_drawdown_usd", metrics.get("max_drawdown", 0.0)))
+
+    if trade_count < min_settled:
+        return {
+            "status": "INSUFFICIENT_DATA",
+            "trade_count": trade_count,
+            "required_minimum": min_settled,
+            "net_realized_pnl": pnl,
+            "profit_factor": pf,
+            "max_drawdown_usd": dd,
+            "live_trading_enabled": False,
+            "reason": f"Insufficient settled trades ({trade_count} settled vs {min_settled} required)",
+        }
+
+    beats_baselines = (pnl > no_trade_pnl) and (pnl > market_implied_pnl)
+
+    if (pnl <= 0.0) or (pf <= 1.0) or (not beats_baselines):
+        return {
+            "status": "NO_EDGE",
+            "trade_count": trade_count,
+            "required_minimum": min_settled,
+            "net_realized_pnl": pnl,
+            "profit_factor": pf,
+            "max_drawdown_usd": dd,
+            "live_trading_enabled": False,
+            "reason": f"No edge: net_realized_pnl=${pnl:+.2f} (NoTrade=${no_trade_pnl:+.2f}, MarketImplied=${market_implied_pnl:+.2f}), profit_factor={pf:.2f}",
+        }
+
+    if (pnl > 0.0) and (pf > 1.1) and beats_baselines and (dd <= 10.0):
+        return {
+            "status": "SHADOW_CANDIDATE",
+            "trade_count": trade_count,
+            "required_minimum": min_settled,
+            "net_realized_pnl": pnl,
+            "profit_factor": pf,
+            "max_drawdown_usd": dd,
+            "live_trading_enabled": False,
+            "reason": "Meets all OOS edge criteria: positive PnL, profit factor > 1.1, beats baselines, max drawdown <= $10",
+        }
+
+    return {
+        "status": "NO_EDGE",
+        "trade_count": trade_count,
+        "required_minimum": min_settled,
+        "net_realized_pnl": pnl,
+        "profit_factor": pf,
+        "max_drawdown_usd": dd,
+        "live_trading_enabled": False,
+        "reason": f"Fails shadow candidate criteria (profit_factor={pf:.2f} <= 1.1 or max_drawdown=${dd:.2f} > $10)",
+    }
+
+
 class TournamentReplayRunner:
     """
     Runs end-to-end replay over ReplayStore observations, executing both
@@ -265,6 +360,17 @@ class TournamentReplayRunner:
         # -------------------------------------------------------------------
         # Export Reports
         # -------------------------------------------------------------------
+        temp_report_for_eval = {
+            "shared_portfolio": {"metrics": asdict(shared_portfolio_metrics)},
+            "tournament_strategies": {"metrics_by_strategy": tournament_strategy_metrics},
+            "baselines": {
+                "NoTradeBaseline": asdict(no_trade_metrics),
+                "MarketImpliedBaseline": asdict(market_implied_metrics),
+                "BuyAndHoldBaseline": asdict(buy_hold_metrics),
+            },
+        }
+        oos_verdict = evaluate_oos_verdict(temp_report_for_eval, min_settled_trades=30)
+
         report_json = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "sample_size_observations": len(observations),
@@ -284,6 +390,7 @@ class TournamentReplayRunner:
                 "MarketImpliedBaseline": asdict(market_implied_metrics),
                 "BuyAndHoldBaseline": asdict(buy_hold_metrics),
             },
+            "oos_verdict": oos_verdict,
         }
 
         json_path = self.output_dir / "tournament_report.json"
@@ -364,6 +471,27 @@ class TournamentReplayRunner:
 - **MarketImplied Baseline PnL:** ${market_implied_metrics.net_realized_pnl:+.2f}
 - **BuyAndHold Baseline PnL:** ${buy_hold_metrics.net_realized_pnl:+.2f}
 
+---
+
+## 4. Out-of-Sample Edge Verdict (Fail-Closed)
+- **Evaluation Timestamp:** {oos_verdict.get('timestamp')}
+- **Required Minimum Settled Trades:** {oos_verdict.get('min_settled_trades')}
+- **Live Trading Enabled:** {oos_verdict.get('live_trading_enabled')} (STRICTLY DISABLED)
+
+### System B (Shared Portfolio) Verdict:
+- **Status:** `{oos_verdict['evaluations']['shared_portfolio']['status']}`
+- **Settled Trades:** {oos_verdict['evaluations']['shared_portfolio']['trade_count']} (Required: {oos_verdict['evaluations']['shared_portfolio']['required_minimum']})
+- **Net Realized PnL:** ${oos_verdict['evaluations']['shared_portfolio']['net_realized_pnl']:+.2f}
+- **Profit Factor:** {oos_verdict['evaluations']['shared_portfolio']['profit_factor']:.2f}
+- **Max Drawdown:** ${oos_verdict['evaluations']['shared_portfolio']['max_drawdown_usd']:.2f}
+- **Reason:** {oos_verdict['evaluations']['shared_portfolio']['reason']}
+
+### System A (Counterfactual Strategies) Verdicts:
+"""
+        for sid, se in oos_verdict['evaluations']['tournament_strategies'].items():
+            md_content += f"- **Strategy `{sid}`:** Status=`{se['status']}` | Trades={se['trade_count']} | PnL=${se['net_realized_pnl']:+.2f} | PF={se['profit_factor']:.2f} | Reason: {se['reason']}\n"
+
+        md_content += """
 *Note: Profitability claims require rigorous out-of-sample (OOS) validation and verification against baselines.*
 """
         md_path.write_text(md_content, encoding="utf-8")

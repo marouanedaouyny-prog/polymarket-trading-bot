@@ -431,7 +431,7 @@ def test_replay_store_unsettled_and_resolution_update(tmp_path):
         resolved_ts="2026-12-19T11:00:00",
     )
     reobs2 = list(store.iter_observations(include_resolved=False))
-    match_obs2 = [o for o in reobs2 if o["market_id"] == "m-unsettled-1" and o["observation_ts"] == "2026-12-19T12:00:00"][0]
+    match_obs2 = [o for o in reobs2 if o["market_id"] == "m-unsettled-1" and o["observation_ts"].startswith("2026-12-19T12:00:00")][0]
     assert match_obs2["resolved_outcome"] == 1
 
 
@@ -475,7 +475,7 @@ async def test_cycles_zero_sync_resolutions(tmp_path, mocker):
 
     mock_response = mocker.AsyncMock()
     mock_response.status = 200
-    mock_response.json = mocker.AsyncMock(return_value={"outcomePrices": ["1", "0"], "closedTime": "2026-12-19T12:00:00"})
+    mock_response.json = mocker.AsyncMock(return_value={"closed": True, "outcomePrices": ["1", "0"], "closedTime": "2026-12-19T12:00:00"})
 
     class MockAsyncCtx:
         def __init__(self, resp):
@@ -535,4 +535,197 @@ def test_observation_ts_distinct_and_current_utc(tmp_path):
     assert obs[0]["metadata"]["created_ts"] == created_ts
     assert obs[1]["metadata"]["created_ts"] == created_ts
 
+
+
+
+
+@pytest.mark.asyncio
+async def test_sync_market_resolutions_strict_closed_gate(tmp_path, mocker):
+    db_file = tmp_path / "strict_gate.db"
+    store = ReplayStore(db_path=str(db_file))
+    store.persist_observation(
+        observation_ts="2026-12-20T00:00:00+00:00",
+        market_id="active-mkt-1",
+        resolved_outcome=None,
+    )
+
+    import importlib.util
+    recorder_path = Path("scripts/tools/record_polymarket_replay.py")
+    spec = importlib.util.spec_from_file_location("record_polymarket_replay_gate", recorder_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mock_response = mocker.AsyncMock()
+    mock_response.status = 200
+    mock_response.json = mocker.AsyncMock(return_value={
+        "closed": False,
+        "outcomePrices": ["0", "1"],
+        "endDate": "2027-05-30T23:59:00Z"
+    })
+
+    class MockAsyncCtx:
+        def __init__(self, resp):
+            self.resp = resp
+        async def __aenter__(self):
+            return self.resp
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    mock_session = mocker.AsyncMock()
+    mock_session.get = mocker.MagicMock(return_value=MockAsyncCtx(mock_response))
+
+    updated = await mod.sync_market_resolutions(mock_session, store)
+    assert updated == 0
+    assert "active-mkt-1" in store.get_unsettled_market_ids()
+
+
+def test_postgres_timestamp_leakage_masking(tmp_path):
+    db_file = tmp_path / "postgres_mask.db"
+    store = ReplayStore(db_path=str(db_file))
+
+    store.persist_observation(
+        observation_ts="2026-12-20T00:30:35+00:00",
+        market_id="m-pg-1",
+        resolved_outcome=1,
+        resolved_ts="2026-12-20 01:17:47.328983+00",
+    )
+
+    reobs = list(store.iter_observations(include_resolved=False))
+    assert len(reobs) == 1
+    assert reobs[0]["resolved_outcome"] is None
+
+    store.persist_observation(
+        observation_ts="2026-12-20T02:00:00+00:00",
+        market_id="m-pg-1",
+        resolved_outcome=1,
+        resolved_ts="2026-12-20 01:17:47.328983+00",
+    )
+    reobs2 = list(store.iter_observations(include_resolved=False))
+    match = [o for o in reobs2 if o["observation_ts"] == "2026-12-20T02:00:00+00:00"][0]
+    assert match["resolved_outcome"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_crypto_updown_markets_mocked(mocker):
+    import importlib.util
+    recorder_path = Path("scripts/tools/record_polymarket_replay.py")
+    spec = importlib.util.spec_from_file_location("record_polymarket_replay_crypto", recorder_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mock_search_resp = mocker.AsyncMock()
+    mock_search_resp.status = 200
+    mock_search_resp.json = mocker.AsyncMock(return_value={
+        "events": [{
+            "markets": [{
+                "id": "crypto-updown-1",
+                "question": "Will Bitcoin go Up or Down today?",
+                "closed": False,
+                "active": True,
+                "clobTokenIds": '["tok1", "tok2"]'
+            }]
+        }]
+    })
+
+    mock_events_resp = mocker.AsyncMock()
+    mock_events_resp.status = 200
+    mock_events_resp.json = mocker.AsyncMock(return_value={
+        "events": [{
+            "markets": [{
+                "id": "crypto-updown-2",
+                "question": "Will Ethereum go Up or Down?",
+                "closed": False,
+                "active": True,
+                "clobTokenIds": '["tok3", "tok4"]'
+            }]
+        }]
+    })
+
+    mock_markets_resp = mocker.AsyncMock()
+    mock_markets_resp.status = 200
+    mock_markets_resp.json = mocker.AsyncMock(return_value=[])
+
+    class MockAsyncCtx:
+        def __init__(self, resp):
+            self.resp = resp
+        async def __aenter__(self):
+            return self.resp
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    class AsyncContextManagerMock:
+        def __init__(self, resp):
+            self.resp = resp
+        async def __aenter__(self):
+            return self.resp
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    def mock_get(url, **kwargs):
+        if "public-search" in url:
+            return AsyncContextManagerMock(mock_search_resp)
+        elif "events" in url:
+            return AsyncContextManagerMock(mock_events_resp)
+        else:
+            return AsyncContextManagerMock(mock_markets_resp)
+
+    mock_session = mocker.AsyncMock()
+    mock_session.get = mock_get
+
+    markets = await mod.fetch_crypto_updown_markets(mock_session, limit=10)
+    assert len(markets) == 2
+    ids = {m["id"] for m in markets}
+    assert "crypto-updown-1" in ids
+    assert "crypto-updown-2" in ids
+
+# --- Merged from final-milestone (OOS verdict & unified pipeline tests) ---
+from src.trading.reporting import evaluate_oos_verdict
+
+def test_evaluate_oos_verdict_states():
+    from src.trading.reporting import evaluate_oos_verdict
+
+    # 1. INSUFFICIENT_DATA (trade_count < 30)
+    report_insufficient = {
+        "baselines": {"NoTradeBaseline": {"net_realized_pnl": 0.0}, "MarketImpliedBaseline": {"net_realized_pnl": -1.0}},
+        "shared_portfolio": {"metrics": {"trade_count": 10, "net_realized_pnl": 5.0, "profit_factor": 1.5, "max_drawdown_usd": 2.0}},
+        "tournament_strategies": {"metrics_by_strategy": {"momentum": {"trade_count": 12, "net_realized_pnl": 3.0, "profit_factor": 1.4, "max_drawdown_usd": 1.5}}},
+    }
+    verdict_insuf = evaluate_oos_verdict(report_insufficient, min_settled_trades=30)
+    assert verdict_insuf["evaluations"]["shared_portfolio"]["status"] == "INSUFFICIENT_DATA"
+    assert verdict_insuf["evaluations"]["tournament_strategies"]["momentum"]["status"] == "INSUFFICIENT_DATA"
+    assert verdict_insuf["live_trading_enabled"] is False
+
+    # 2. NO_EDGE (trade_count >= 30, but net_realized_pnl <= 0 or fails baselines)
+    report_no_edge = {
+        "baselines": {"NoTradeBaseline": {"net_realized_pnl": 0.0}, "MarketImpliedBaseline": {"net_realized_pnl": 2.0}},
+        "shared_portfolio": {"metrics": {"trade_count": 35, "net_realized_pnl": -2.0, "profit_factor": 0.8, "max_drawdown_usd": 12.0}},
+        "tournament_strategies": {"metrics_by_strategy": {"momentum": {"trade_count": 32, "net_realized_pnl": 1.0, "profit_factor": 1.05, "max_drawdown_usd": 5.0}}},
+    }
+    verdict_no_edge = evaluate_oos_verdict(report_no_edge, min_settled_trades=30)
+    assert verdict_no_edge["evaluations"]["shared_portfolio"]["status"] == "NO_EDGE"
+    assert verdict_no_edge["evaluations"]["tournament_strategies"]["momentum"]["status"] == "NO_EDGE"
+    assert verdict_no_edge["live_trading_enabled"] is False
+
+    # 3. SHADOW_CANDIDATE (trade_count >= 30, net_realized_pnl > 0, profit_factor > 1.1, beats baselines, max_drawdown <= 10)
+    report_candidate = {
+        "baselines": {"NoTradeBaseline": {"net_realized_pnl": 0.0}, "MarketImpliedBaseline": {"net_realized_pnl": 1.0}},
+        "shared_portfolio": {"metrics": {"trade_count": 35, "net_realized_pnl": 15.0, "profit_factor": 1.8, "max_drawdown_usd": 4.5}},
+        "tournament_strategies": {"metrics_by_strategy": {"momentum": {"trade_count": 35, "net_realized_pnl": 12.0, "profit_factor": 1.6, "max_drawdown_usd": 5.0}}},
+    }
+    verdict_cand = evaluate_oos_verdict(report_candidate, min_settled_trades=30)
+    assert verdict_cand["evaluations"]["shared_portfolio"]["status"] == "SHADOW_CANDIDATE"
+    assert verdict_cand["evaluations"]["tournament_strategies"]["momentum"]["status"] == "SHADOW_CANDIDATE"
+    assert verdict_cand["live_trading_enabled"] is False
+    assert verdict_cand["evaluations"]["shared_portfolio"]["live_trading_enabled"] is False
+
+
+def test_run_shadow_pipeline_no_clob_adapter_import():
+    pipeline_path = Path("scripts/tools/run_shadow_pipeline.py")
+    content = pipeline_path.read_text(encoding="utf-8")
+    assert "import clob_adapter" not in content
+    assert "clob_adapter" not in content or "zero clob_adapter" in content or "clob_adapter imports" in content
+
+    reporting_path = Path("src/trading/reporting.py")
+    rep_content = reporting_path.read_text(encoding="utf-8")
+    assert "import clob_adapter" not in rep_content
 
