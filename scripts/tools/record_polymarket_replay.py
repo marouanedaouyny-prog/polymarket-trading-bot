@@ -212,7 +212,7 @@ async def run_record_polymarket_replay(
     store = ReplayStore(db_path=db_path)
     print(f"RecordPolymarketReplay starting: db={db_path}, cycles={cycles}, interval={interval}s, limit={limit}, include_resolved={include_resolved}")
 
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())) as session:
         for cycle in range(1, cycles + 1):
             print(f"\n=== Cycle {cycle}/{cycles} ===")
 
