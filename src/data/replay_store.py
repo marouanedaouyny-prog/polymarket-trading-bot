@@ -14,10 +14,38 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Iterator
 
 
-def _parse_ts(ts: str) -> datetime:
-    """Parse an ISO timestamp string, returning datetime.min on failure."""
+def normalize_utc_iso(ts: Optional[str]) -> Optional[str]:
+    """Normalize a timestamp to canonical ISO-8601 UTC ('T' separator, '+00:00' offset).
+
+    Handles Postgres/Gamma formats like "2026-12-20 01:17:47.328983+00"
+    and ISO strings like "2026-12-20T01:17:47Z". Returns None on failure.
+    """
+    if ts is None:
+        return None
     try:
-        return datetime.fromisoformat(ts)
+        dt = datetime.fromisoformat(ts)
+    except (ValueError, TypeError):
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt = dt.astimezone(timezone.utc)
+    return dt.isoformat()
+
+
+def _parse_ts(ts: str) -> datetime:
+    """Parse an ISO timestamp string, returning datetime.min on failure.
+
+    Uses normalize_utc_iso first so Postgres formats (space separator,
+    "+00" offset) parse correctly; comparison is on parsed datetimes.
+    """
+    normalized = normalize_utc_iso(ts)
+    if normalized is None:
+        return datetime.min
+    try:
+        return datetime.fromisoformat(normalized)
     except (ValueError, TypeError):
         return datetime.min
 
@@ -100,6 +128,8 @@ class ReplayStore:
         metadata: Optional[Dict[str, Any]] = None,
     ):
         """Persist one timestamped observation."""
+        observation_ts = normalize_utc_iso(observation_ts) or observation_ts
+        resolved_ts = normalize_utc_iso(resolved_ts) if resolved_ts is not None else None
         conn = sqlite3.connect(str(self.db_path))
         c = conn.cursor()
 
@@ -200,25 +230,25 @@ class ReplayStore:
                     continue
                 try:
                     record = json.loads(line)
-                    self.persist_observation(
-                        observation_ts=record.get("observation_ts", ""),
-                        market_id=record.get("market_id", ""),
-                        condition_id=record.get("condition_id"),
-                        yes_token_id=record.get("yes_token_id"),
-                        no_token_id=record.get("no_token_id"),
-                        domain=record.get("domain"),
-                        category=record.get("category"),
-                        resolution_criteria=record.get("resolution_criteria"),
-                        resolution_rules_verified=record.get("resolution_rules_verified", False),
-                        resolved_outcome=record.get("resolved_outcome"),
-                        resolved_ts=record.get("resolved_ts"),
-                        full_orderbook_depth=record.get("full_orderbook_depth"),
-                        trades=record.get("trades"),
-                        volume=record.get("volume"),
-                        liquidity=record.get("liquidity"),
-                    )
                 except json.JSONDecodeError:
                     continue
+                self.persist_observation(
+                    observation_ts=record.get("observation_ts", ""),
+                    market_id=record.get("market_id", ""),
+                    condition_id=record.get("condition_id"),
+                    yes_token_id=record.get("yes_token_id"),
+                    no_token_id=record.get("no_token_id"),
+                    domain=record.get("domain"),
+                    category=record.get("category"),
+                    resolution_criteria=record.get("resolution_criteria"),
+                    resolution_rules_verified=record.get("resolution_rules_verified", False),
+                    resolved_outcome=record.get("resolved_outcome"),
+                    resolved_ts=record.get("resolved_ts"),
+                    full_orderbook_depth=record.get("full_orderbook_depth"),
+                    trades=record.get("trades"),
+                    volume=record.get("volume"),
+                    liquidity=record.get("liquidity"),
+                )
 
     def export_jsonl(self, output_path: str, include_resolved: bool = False):
         """Export all observations to a JSONL file."""
@@ -276,6 +306,7 @@ class ReplayStore:
         or orderbook snapshots.
         Returns number of updated rows.
         """
+        resolved_ts = normalize_utc_iso(resolved_ts) if resolved_ts is not None else resolved_ts
         conn = sqlite3.connect(str(self.db_path))
         c = conn.cursor()
         c.execute(

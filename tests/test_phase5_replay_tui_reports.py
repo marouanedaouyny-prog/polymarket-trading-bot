@@ -9,6 +9,7 @@ Strict Unit & Integration Tests for Phase 5 & Phase 6 (`tests/test_phase5_replay
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import tempfile
@@ -454,4 +455,84 @@ def test_settle_outcome_from_outcome_prices():
     assert mod.settle_outcome_from_outcome_prices('["0.5", "0.5"]') is None
     assert mod.settle_outcome_from_outcome_prices(None) is None
     assert mod.settle_outcome_from_outcome_prices("invalid") is None
+
+
+@pytest.mark.asyncio
+async def test_cycles_zero_sync_resolutions(tmp_path, mocker):
+    db_file = tmp_path / "cycles_zero.db"
+    store = ReplayStore(db_path=str(db_file))
+    store.persist_observation(
+        observation_ts="2026-12-19T10:00:00",
+        market_id="m-sync-0",
+        resolved_outcome=None,
+    )
+
+    import importlib.util
+    recorder_path = Path("scripts/tools/record_polymarket_replay.py")
+    spec = importlib.util.spec_from_file_location("record_polymarket_replay_cyc0", recorder_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mock_response = mocker.AsyncMock()
+    mock_response.status = 200
+    mock_response.json = mocker.AsyncMock(return_value={"outcomePrices": ["1", "0"], "closedTime": "2026-12-19T12:00:00"})
+
+    class MockAsyncCtx:
+        def __init__(self, resp):
+            self.resp = resp
+        async def __aenter__(self):
+            return self.resp
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    mock_session = mocker.AsyncMock()
+    mock_session.get = mocker.MagicMock(return_value=MockAsyncCtx(mock_response))
+
+    mock_session_instance = mocker.AsyncMock()
+    mock_session_instance.get = mocker.MagicMock(return_value=MockAsyncCtx(mock_response))
+    mock_session_instance.__aenter__ = mocker.AsyncMock(return_value=mock_session_instance)
+    mock_session_instance.__aexit__ = mocker.AsyncMock(return_value=None)
+
+    mocker.patch("aiohttp.ClientSession", return_value=mock_session_instance)
+
+    await mod.run_record_polymarket_replay(
+        db_path=str(db_file),
+        cycles=0,
+        interval=1,
+        limit=10,
+        include_resolved=False,
+        sync_resolutions=True,
+    )
+
+    unsettled = store.get_unsettled_market_ids()
+    assert len(unsettled) == 0
+
+
+def test_observation_ts_distinct_and_current_utc(tmp_path):
+    import time
+    db_file = tmp_path / "obs_ts.db"
+    store = ReplayStore(db_path=str(db_file))
+
+    created_ts = "1700000000"
+    obs_ts_1 = datetime.now(timezone.utc).isoformat()
+    time.sleep(0.01)
+    obs_ts_2 = datetime.now(timezone.utc).isoformat()
+
+    store.persist_observation(
+        observation_ts=obs_ts_1,
+        market_id="m-repeat",
+        metadata={"created_ts": created_ts},
+    )
+    store.persist_observation(
+        observation_ts=obs_ts_2,
+        market_id="m-repeat",
+        metadata={"created_ts": created_ts},
+    )
+
+    obs = list(store.iter_observations(include_resolved=True))
+    assert len(obs) == 2
+    assert obs[0]["observation_ts"] != obs[1]["observation_ts"]
+    assert obs[0]["metadata"]["created_ts"] == created_ts
+    assert obs[1]["metadata"]["created_ts"] == created_ts
+
 
