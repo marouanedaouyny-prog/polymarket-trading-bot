@@ -26,7 +26,17 @@ if str(repo_root) not in sys.path:
 
 from src.data.replay_store import ReplayStore
 from src.data.trace_importer import import_traces
-from scripts.tools.record_polymarket_replay import run_record_polymarket_replay
+import sys as _sys
+from pathlib import Path as _Path
+_this_dir = str(_Path(__file__).resolve().parent)
+_repo_root = str(_Path(__file__).resolve().parent.parent.parent)
+for _d in (_this_dir, _repo_root):
+    if _d not in _sys.path:
+        _sys.path.insert(0, _d)
+try:
+    from scripts.tools.record_polymarket_replay import run_record_polymarket_replay
+except ModuleNotFoundError:
+    from record_polymarket_replay import run_record_polymarket_replay
 from src.trading.reporting import TournamentReplayRunner, evaluate_oos_verdict
 
 
