@@ -195,12 +195,114 @@ def normalize_outcome(value: Any) -> Optional[int]:
     return None
 
 
+def settle_outcome_from_outcome_prices(outcome_prices_raw: Any) -> Optional[int]:
+    """
+    Parse outcomePrices which may be a JSON string or list.
+    Returns 1 if [1, 0] or [1.0, 0.0] (YES won), 0 if [0, 1] or [0.0, 1.0] (NO won), else None.
+    Never fabricates outcomes for ambiguous/unresolved markets.
+    """
+    prices: Optional[List[Any]] = None
+    if isinstance(outcome_prices_raw, list):
+        prices = outcome_prices_raw
+    elif isinstance(outcome_prices_raw, str):
+        try:
+            parsed = json.loads(outcome_prices_raw)
+            if isinstance(parsed, list):
+                prices = parsed
+        except json.JSONDecodeError:
+            pass
+
+    if not prices or len(prices) < 2:
+        return None
+
+    try:
+        p0 = float(prices[0])
+        p1 = float(prices[1])
+    except (ValueError, TypeError):
+        return None
+
+    if p0 >= 0.99 and p1 <= 0.01:
+        return 1
+    if p0 <= 0.01 and p1 >= 0.99:
+        return 0
+    return None
+
+
+async def sync_market_resolutions(session: aiohttp.ClientSession, store: ReplayStore) -> int:
+    """
+    Queries Gamma GET /markets/{market_id} ONLY for unsettled market_ids already in ReplayStore.
+    When closed and has clear winning outcome, calls store.update_market_resolution(...).
+    Returns count of updated markets.
+    """
+    unsettled_ids = store.get_unsettled_market_ids()
+    if not unsettled_ids:
+        return 0
+
+    updated = 0
+    for market_id in unsettled_ids:
+        try:
+            async with session.get(
+                f"{GAMMA_BASE_URL}/markets/{market_id}",
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as response:
+                if response.status != 200:
+                    continue
+                data = await response.json()
+                if not isinstance(data, dict):
+                    continue
+
+                outcome = settle_outcome_from_outcome_prices(data.get("outcomePrices"))
+                if outcome is not None:
+                    closed_time = data.get("closedTime") or data.get("endDate") or datetime.now(timezone.utc).isoformat()
+                    rows_updated = store.update_market_resolution(market_id, outcome, str(closed_time))
+                    if rows_updated > 0:
+                        updated += rows_updated
+                        print(f"  SYNC-RESOLUTION {market_id}: resolved_outcome={outcome}, resolved_ts={closed_time}")
+        except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as e:
+            print(f"Gamma sync-resolution error for {market_id}: {e}", file=sys.stderr)
+
+    return updated
+
+
+async def fetch_crypto_updown_markets(session: aiohttp.ClientSession, limit: int) -> List[Dict[str, Any]]:
+    """
+    Fetches an additional batch of active short-term Crypto Up/Down markets from Gamma
+    (searching/filtering active crypto markets with 'up or down' in the question).
+    """
+    markets: List[Dict[str, Any]] = []
+    try:
+        async with session.get(
+            f"{GAMMA_BASE_URL}/markets",
+            params={
+                "active": "true",
+                "closed": "false",
+                "q": "up or down",
+                "limit": limit,
+            },
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as response:
+            if response.status == 200:
+                data = await response.json()
+                if isinstance(data, list):
+                    markets.extend(data)
+                elif isinstance(data, dict):
+                    m = data.get("markets")
+                    if isinstance(m, list):
+                        markets.extend(m)
+    except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as e:
+        print(f"Gamma crypto-updown fetch error: {e}", file=sys.stderr)
+
+    return markets
+
+
 async def run_record_polymarket_replay(
     db_path: str,
     cycles: int,
     interval: float,
     limit: int,
     include_resolved: bool,
+    sync_resolutions: bool = False,
+    include_crypto_updown: bool = False,
 ) -> None:
     """
     Main loop: fetch active markets from Gamma + CLOB, persist to ReplayStore.
@@ -218,6 +320,15 @@ async def run_record_polymarket_replay(
 
             markets = await fetch_gamma_markets(session, limit=limit, include_resolved=include_resolved)
             print(f"Fetched {len(markets)} markets from Gamma API")
+
+            if include_crypto_updown:
+                crypto_markets = await fetch_crypto_updown_markets(session, limit=limit)
+                print(f"Fetched {len(crypto_markets)} crypto up/down markets from Gamma API")
+                markets.extend(crypto_markets)
+
+            if sync_resolutions:
+                synced_count = await sync_market_resolutions(session, store)
+                print(f"Synced resolutions for {synced_count} markets")
 
             for market in markets:
                 market_id = market.get("id", "")
@@ -338,6 +449,10 @@ def main() -> None:
                         help="Maximum markets to fetch per cycle (default: 15)")
     parser.add_argument("--include-resolved", action="store_true",
                         help="Include resolved outcomes when available")
+    parser.add_argument("--sync-resolutions", action="store_true",
+                        help="Sync resolutions for unsettled markets in store")
+    parser.add_argument("--include-crypto-updown", action="store_true",
+                        help="Include active short-term Crypto Up/Down markets")
     args = parser.parse_args()
 
     try:
@@ -347,6 +462,8 @@ def main() -> None:
             interval=args.interval,
             limit=args.limit,
             include_resolved=args.include_resolved,
+            sync_resolutions=args.sync_resolutions,
+            include_crypto_updown=args.include_crypto_updown,
         ))
     except KeyboardInterrupt:
         print("\nRecorder interrupted by user", file=sys.stderr)

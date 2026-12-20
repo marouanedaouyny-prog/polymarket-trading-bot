@@ -385,3 +385,73 @@ def test_record_polymarket_replay_recorder_modules():
     assert "from src.execution.clob_adapter" not in rec_src
     assert "import clob_adapter" not in rec_src
     assert "private_key" not in rec_src
+
+
+def test_replay_store_unsettled_and_resolution_update(tmp_path):
+    db_file = tmp_path / "test_unsettled.db"
+    store = ReplayStore(db_path=str(db_file))
+
+    # Persist an unsettled observation
+    store.persist_observation(
+        observation_ts="2026-12-19T10:00:00",
+        market_id="m-unsettled-1",
+        resolved_outcome=None,
+        resolved_ts=None,
+    )
+    # Persist a settled observation
+    store.persist_observation(
+        observation_ts="2026-12-19T08:00:00",
+        market_id="m-settled-1",
+        resolved_outcome=1,
+        resolved_ts="2026-12-19T09:00:00",
+    )
+
+    unsettled = store.get_unsettled_market_ids()
+    assert "m-unsettled-1" in unsettled
+    assert "m-settled-1" not in unsettled
+
+    # Update resolution for unsettled market
+    updated = store.update_market_resolution("m-unsettled-1", 1, "2026-12-19T11:00:00")
+    assert updated == 1
+
+    # Verify unsettled list is now empty
+    assert len(store.get_unsettled_market_ids()) == 0
+
+    # Verify no-leakage masking: observation_ts (10:00:00) < resolved_ts (11:00:00) -> resolved_outcome masked to None
+    reobs = list(store.iter_observations(include_resolved=False))
+    match_obs = [o for o in reobs if o["market_id"] == "m-unsettled-1"][0]
+    assert match_obs["resolved_outcome"] is None
+
+    # When observation_ts (12:00:00) >= resolved_ts (11:00:00)
+    store.persist_observation(
+        observation_ts="2026-12-19T12:00:00",
+        market_id="m-unsettled-1",
+        resolved_outcome=1,
+        resolved_ts="2026-12-19T11:00:00",
+    )
+    reobs2 = list(store.iter_observations(include_resolved=False))
+    match_obs2 = [o for o in reobs2 if o["market_id"] == "m-unsettled-1" and o["observation_ts"] == "2026-12-19T12:00:00"][0]
+    assert match_obs2["resolved_outcome"] == 1
+
+
+def test_settle_outcome_from_outcome_prices():
+    import importlib.util
+    recorder_path = Path("scripts/tools/record_polymarket_replay.py")
+    spec = importlib.util.spec_from_file_location("record_polymarket_replay_settle", recorder_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # YES won: ["1", "0"] or ["1.0", "0.0"]
+    assert mod.settle_outcome_from_outcome_prices(["1", "0"]) == 1
+    assert mod.settle_outcome_from_outcome_prices('["1.0", "0.0"]') == 1
+
+    # NO won: ["0", "1"] or ["0.0", "1.0"]
+    assert mod.settle_outcome_from_outcome_prices(["0", "1"]) == 0
+    assert mod.settle_outcome_from_outcome_prices('["0.0", "1.0"]') == 0
+
+    # Unsettled: ["0.55", "0.45"] or invalid -> None
+    assert mod.settle_outcome_from_outcome_prices(["0.55", "0.45"]) is None
+    assert mod.settle_outcome_from_outcome_prices('["0.5", "0.5"]') is None
+    assert mod.settle_outcome_from_outcome_prices(None) is None
+    assert mod.settle_outcome_from_outcome_prices("invalid") is None
+

@@ -257,3 +257,36 @@ class ReplayStore:
         result = c.fetchone()[0]
         conn.close()
         return result
+
+    def get_unsettled_market_ids(self) -> List[str]:
+        """Return distinct market_ids where resolved_outcome IS NULL."""
+        conn = sqlite3.connect(str(self.db_path))
+        c = conn.cursor()
+        c.execute("SELECT DISTINCT market_id FROM observations WHERE resolved_outcome IS NULL")
+        rows = c.fetchall()
+        conn.close()
+        return [row[0] for row in rows if row[0]]
+
+    def update_market_resolution(
+        self, market_id: str, resolved_outcome: int, resolved_ts: str
+    ) -> int:
+        """
+        Update matching unsettled rows (resolved_outcome IS NULL) for market_id
+        with resolved_outcome and resolved_ts, without modifying observation_ts
+        or orderbook snapshots.
+        Returns number of updated rows.
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        c = conn.cursor()
+        c.execute(
+            """
+            UPDATE observations
+            SET resolved_outcome = ?, resolved_ts = ?
+            WHERE market_id = ? AND resolved_outcome IS NULL
+            """,
+            (resolved_outcome, resolved_ts, market_id),
+        )
+        updated_count = c.rowcount
+        conn.commit()
+        conn.close()
+        return updated_count
