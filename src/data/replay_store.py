@@ -321,3 +321,25 @@ class ReplayStore:
         conn.commit()
         conn.close()
         return updated_count
+
+    def get_settled_resolutions(self) -> Dict[str, tuple[int, str]]:
+        """
+        Return {market_id: (resolved_outcome, resolved_ts)} for markets
+        with resolved_outcome IS NOT NULL AND resolved_ts IS NOT NULL.
+        """
+        conn = sqlite3.connect(str(self.db_path))
+        c = conn.cursor()
+        c.execute(
+            """
+            SELECT market_id, resolved_outcome, resolved_ts
+            FROM observations
+            WHERE resolved_outcome IS NOT NULL AND resolved_ts IS NOT NULL
+            """
+        )
+        rows = c.fetchall()
+        conn.close()
+        resolutions = {}
+        for market_id, outcome, r_ts in rows:
+            if market_id and market_id not in resolutions:
+                resolutions[market_id] = (int(outcome), r_ts)
+        return resolutions

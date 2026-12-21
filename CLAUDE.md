@@ -1,72 +1,19 @@
-# CLAUDE.md
+# POLYMARKET SHADOW & OOS ENGINE ? STRICT OPERATING CONSTITUTION
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Every agent and tool operating in this repository MUST strictly obey ALL rules below. Violations are hard failures.
 
-## Commands
+## HARD PROHIBITIONS (NEVER VIOLATE)
+1. **NO GIT WORKTREES:** NEVER call `EnterWorktree` or `git worktree add`. Work ONLY in the repo root (`C:\Users\hp\Desktop\New folder\polymarket`) on branch `master`.
+2. **NO LIVE TRADING / ZERO REAL ORDERS:** Always enforce `DRY_RUN=true`, `TRADING_MODE=paper`, `ENABLE_LIVE_TRADING=false`, `POLYMARKET_ALLOW_REAL_ORDERS=false`.
+3. **ZERO `clob_adapter` IN SHADOW PIPELINE:** Never import or call `clob_adapter` in `src/data/`, `src/trading/`, or `scripts/tools/`.
+4. **ZERO FABRICATED DATA:** Never invent synthetic prices, fallback `0.49`/`0.51` prices when L2 book exists, synthetic `fair_probability`, or unverified outcomes. Always fail closed (`SKIP` / `HOLD`).
+5. **ZERO LOOK-AHEAD LEAKAGE:** All timestamps MUST be canonical UTC ISO-8601 (`T` separator + `+00:00`). Mask `resolved_outcome=None` whenever `observation_ts < resolved_ts`. Settlement requires `bool(closed) is True` AND conclusive `outcomePrices` (`["1","0"]` or `["0","1"]`).
+6. **COUNTERFACTUAL ACCOUNTING SEPARATION:** System A strategy accounts are strictly independent and MUST NEVER be summed. System B obeys `$40` total / `$30` reserve / `$10` deployable / `MAX_OPEN_POSITIONS=1`. Feed ONLY settled trades into `BanditBrain`.
+7. **NO UNVERIFIED "DONE" CLAIMS:** Never claim completion without running `python scripts/tools/verify_strict_env.py` on `master` and reporting verbatim `git diff --stat` + exact pytest output. Do NOT run `git commit` or `git push` unless explicitly instructed.
 
-Use Python 3.11 (the CI and container version). Run commands from the repository root.
-
-```bash
-# Install runtime and CI/development dependencies
-python -m pip install -r requirements.txt
-python -m pip install mypy flake8 black isort pytest pytest-cov pytest-asyncio
-
-# Run the FastAPI service (FASTAPI_API_KEY is required at import time)
-FASTAPI_API_KEY=dev-key python entrypoint.py
-# Windows PowerShell: $env:FASTAPI_API_KEY='dev-key'; python entrypoint.py
-
-# Run the finite synthetic paper-trading loop
-python -m src.polymarket_bot.scripts.run_paper
-
-# Build/syntax smoke check
-python -m compileall -q src entrypoint.py agent_trading_system.py
-
-# Tests
-python -m pytest tests
-python -m pytest tests/test_integration_pipeline.py::TestFilterRiskOrderPipeline::test_full_buy_sell_pnl_flow
-python -m pytest tests --cov=src --cov-report=term-missing
-
-# CI checks
-python -m flake8 src --count --select=E9,F63,F7,F82 --show-source --statistics
-python -m mypy src/utils/config.py src/utils/logger.py --ignore-missing-imports
-python -m black --check src
-python -m isort --check src
-python -m flake8 src --max-line-length=120
-
-# Container
-docker build -t polymarket-bot .
-docker compose up
-```
-
-`pytest.ini` is the active pytest configuration; it overrides the pytest table in `pyproject.toml`. Some older tests call the public Polymarket API and can be slow or network-dependent; prefer focused mocked tests while iterating, then run the full suite.
-
-## Architecture
-
-This repository has two primary runtime entrypoints:
-
-- `entrypoint.py` imports `src.api.main:app` and starts Uvicorn on port 7860. `src/api/main.py` owns middleware, API-key authentication, startup safety checks, and router registration. Routers under `src/api/routers/` use process-local managers from `src/api/state.py`.
-- `agent_trading_system.py` is the standalone orchestration path. `TradingAgentSystem` composes the market client, calibrated predictor, dynamic risk manager, SQLite persistence, paper ledger, optional MiroFish intelligence, and session reporting.
-
-The core trading flow is:
-
-1. `src/data/` fetches and normalizes Gamma/CLOB market data and stores price history/state.
-2. `src/trading/signal_filter.py`, `src/trading/strategies.py`, and `src/ml/` filter markets and produce model/strategy signals. Untrained `MarketPredictor` falls back to market price rather than inventing confidence.
-3. `src/risk/` enforces position, drawdown, daily-loss, and kill-switch limits.
-4. `src/execution/order_manager.py` tracks orders, fills, positions, and realized P&L. Paper mode simulates fills; live mode delegates to `src/execution/clob_adapter.py` only after all safety gates pass.
-5. Runtime artifacts are written under `data/` and `models/`; SQLite persistence is initialized by `src/data/sqlite_db.py`.
-
-The tree also contains parallel/legacy implementations (`legacy/`, older `src/core/`, `src/polymarket_bot/`, and duplicate storage/risk modules). Before changing one, trace imports from the active entrypoint or router and update callers/tests for the wired implementation only.
-
-## Configuration and Safety Invariants
-
-- `src/utils/config.py` is the central trading configuration. Process environment variables take precedence; it then loads `config/.env`, falling back to root `.env`.
-- Paper/sandbox behavior is the default. Do not weaken the live-order gates: live execution requires `TRADING_MODE=live`, `ENABLE_LIVE_TRADING=true`, `POLYMARKET_ALLOW_REAL_ORDERS=true`, all credentials, an available CLOB adapter, and a fresh passing `data/readiness_verdict.json` from `python scripts/tools/readiness_check.py --json data/readiness_verdict.json`.
-- The API fails at import when `FASTAPI_API_KEY` is missing. Protected routes require the `X-API-Key` header; health/docs/dashboard routes are public.
-- Treat model metrics as evidence, not guaranteed performance. Preserve chronological validation, calibration checks, leakage rejection, and fail-closed fallbacks in money paths.
-
-## Repository Conventions
-
-- Keep changes minimal and validate inputs at API, connector, and execution boundaries.
-- Read files before editing. Keep source files under 500 lines where practical; do not place new scripts, tests, or generated output at repository root—use `scripts/`, `tests/`, `src/`, `config/`, or `docs/`.
-- Do not rewrite generated trading data, model artifacts, or the user's unrelated worktree changes unless the task explicitly requires it.
-- After code changes, run the narrowest affected test first, then the full applicable CI checks above.
+## MANDATORY 4-ROLE EXECUTION PROTOCOL
+Every task MUST execute these 4 roles in strict order (see `.claude/rules/02-agent-roles.md`):
+1. **Role 1 ? Architect (Scope Lock):** Confirm `pwd` == repo root and `git branch --show-current` == `master`. Read target files first. List exact files to modify.
+2. **Role 2 ? Builder (Scoped Implementation):** Edit ONLY declared files. Never modify `.ccm/PROGRESS.md`, `data/shadow/shadow_ledger.jsonl`, or `.claude/settings.local.json`. Never invent API endpoints (check `.claude/rules/03-polymarket-apis.md`).
+3. **Role 3 ? Auditor (Invariant Audit):** Verify zero `clob_adapter` imports, zero look-ahead leakage, zero worktrees created, zero fabricated values, zero duplicated function definitions.
+4. **Role 4 ? Verifier (Gatekeeper):** Run `python scripts/tools/verify_strict_env.py`. If any check fails, fix it before replying. Report exact `git diff --stat` and verbatim test counts.

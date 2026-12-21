@@ -75,7 +75,7 @@ async def async_main() -> None:
             cycles=args.cycles,
             interval=args.interval,
             limit=args.limit,
-            include_resolved=True,
+            include_resolved=False,
             sync_resolutions=args.sync_resolutions,
             include_crypto_updown=args.include_crypto_updown,
         )

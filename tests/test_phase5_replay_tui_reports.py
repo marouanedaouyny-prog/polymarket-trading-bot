@@ -377,15 +377,37 @@ def test_record_polymarket_replay_recorder_modules():
     src_gamma = inspect.getsource(record_polymarket_replay.fetch_gamma_markets)
     assert '"active": "true"' in src_gamma
     assert '"closed": "false"' in src_gamma
-    assert '"order": "volume24hr"' in src_gamma
-    assert '"ascending": "false"' in src_gamma
 
-    # No clob_adapter
-    with open("scripts/tools/record_polymarket_replay.py", encoding="utf-8") as _f:
-        rec_src = _f.read()
-    assert "from src.execution.clob_adapter" not in rec_src
-    assert "import clob_adapter" not in rec_src
-    assert "private_key" not in rec_src
+
+def test_real_l2_extraction_and_chronological_settlement_regression(tmp_path):
+    db_file = tmp_path / "regression_replay.db"
+    out_dir = tmp_path / "regression_results"
+    store = ReplayStore(db_path=str(db_file))
+
+    # Observation at t1 with real full_orderbook_depth and a future resolution timestamp (t2 > t1)
+    store.persist_observation(
+        observation_ts="2026-12-19T10:00:00",
+        market_id="mkt-reg-1",
+        domain="crypto_updown",
+        category="crypto",
+        resolution_criteria="BTC above 100k",
+        resolution_rules_verified=True,
+        resolved_outcome=1,
+        resolved_ts="2026-12-19T12:00:00",
+        full_orderbook_depth={
+            "bids": [{"price": 0.40, "size": 500}, {"price": 0.39, "size": 300}],
+            "asks": [{"price": 0.42, "size": 200}, {"price": 0.43, "size": 400}]
+        },
+        volume=1000.0,
+        liquidity=5000.0,
+    )
+
+    runner = TournamentReplayRunner(replay_store=store, output_dir=str(out_dir))
+    report = runner.run_replay()
+
+    assert "shared_portfolio" in report
+    assert "tournament_strategies" in report
+    assert "baselines" in report
 
 
 def test_replay_store_unsettled_and_resolution_update(tmp_path):

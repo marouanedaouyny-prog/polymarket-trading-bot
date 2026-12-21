@@ -143,6 +143,8 @@ class TournamentReplayRunner:
         if not observations:
             return {"status": "empty", "message": "No observations in replay store"}
 
+        settled_resolutions = self.replay_store.get_settled_resolutions()
+
         # Initialize registries and allocators
         registry = StrategyRegistry()
         strategy_ids = list(registry.strategies.keys())
@@ -155,6 +157,7 @@ class TournamentReplayRunner:
         shared_rejections: List[Dict[str, Any]] = []
 
         market_price_history: Dict[str, List[float]] = {}
+        market_volume_history: Dict[str, List[float]] = {}
 
         # Process each chronological observation
         for obs in observations:
@@ -163,27 +166,100 @@ class TournamentReplayRunner:
             category = obs.get("category", "crypto")
             domain = obs.get("domain", "crypto_updown")
             orderbook = obs.get("full_orderbook_depth")
-            resolved_outcome = obs.get("resolved_outcome")
             obs_meta = obs.get("metadata", {})
 
-            bid = obs_meta.get("bid", 0.49)
-            ask = obs_meta.get("ask", 0.51)
-            spread = obs_meta.get("spread", ask - bid)
-            imbalance = obs_meta.get("imbalance", obs_meta.get("imb", 0.0))
-            fair_prob = obs_meta.get("mc_p_win")
+            # ---------------------------------------------------------------
+            # Chronological Settlement Pass before processing observation
+            # ---------------------------------------------------------------
+            for sid, acc in tournament.accounts.items():
+                positions_to_settle = []
+                for m_id, pos in acc.state.positions.items():
+                    if m_id in settled_resolutions:
+                        outcome, resolved_ts = settled_resolutions[m_id]
+                        entry_ts = pos.get("entry_ts", obs_ts)
+                        if resolved_ts <= obs_ts and resolved_ts >= entry_ts:
+                            positions_to_settle.append((m_id, outcome, resolved_ts))
+                for m_id, outcome, resolved_ts in positions_to_settle:
+                    pos = acc.state.positions.get(m_id)
+                    if pos:
+                        exit_px = 1.0 if outcome == 1 else 0.0
+                        pnl = acc.close_position(m_id, exit_px)
+                        trade_rec = {
+                            "timestamp": resolved_ts,
+                            "strategy_id": sid,
+                            "market_id": m_id,
+                            "net_realized_pnl": pnl,
+                            "status": "settled",
+                            "category": pos.get("category", category),
+                            "price_bucket": "0.30-0.50",
+                            "fee": pos.get("entry_fee", 0.0),
+                            "slippage": 0.0,
+                            "predicted_probability": pos.get("predicted_probability", 0.5),
+                            "won": pnl > 0,
+                        }
+                        system_a_trades[sid].append(trade_rec)
+                        bandit.update_from_settlement(sid, trade_rec)
 
-            if not orderbook and bid is not None and ask is not None:
-                orderbook = {
-                    "bids": [{"price": float(bid), "size": 100.0}],
-                    "asks": [{"price": float(ask), "size": 100.0}],
-                }
+            if shared_allocator.open_position:
+                m_id = shared_allocator.open_position.get("market_id")
+                if m_id in settled_resolutions:
+                    outcome, resolved_ts = settled_resolutions[m_id]
+                    entry_ts = shared_allocator.open_position.get("entry_ts", obs_ts)
+                    if resolved_ts <= obs_ts and resolved_ts >= entry_ts:
+                        exit_px = 1.0 if outcome == 1 else 0.0
+                        pnl = shared_allocator.close_open_position(exit_px)
+                        trade_rec = {
+                            "timestamp": resolved_ts,
+                            "market_id": m_id,
+                            "net_realized_pnl": pnl,
+                            "status": "settled",
+                            "category": shared_allocator.open_position.get("category", category),
+                            "fee": shared_allocator.open_position.get("entry_fee", 0.0),
+                            "slippage": 0.0,
+                            "predicted_probability": shared_allocator.open_position.get("predicted_probability", 0.6),
+                            "won": pnl > 0,
+                        }
+                        system_b_trades.append(trade_rec)
 
-            # Maintain rolling price history per market_id (zero look-ahead)
+            # ---------------------------------------------------------------
+            # Real L2 Orderbook Extraction & Rolling History
+            # ---------------------------------------------------------------
+            sorted_bids = []
+            sorted_asks = []
+            if orderbook and orderbook.get("bids") and orderbook.get("asks"):
+                sorted_bids = sorted(orderbook["bids"], key=lambda x: float(x.get("price", 0.0)), reverse=True)
+                sorted_asks = sorted(orderbook["asks"], key=lambda x: float(x.get("price", 0.0)))
+
+            if sorted_bids and sorted_asks:
+                best_bid = float(sorted_bids[0]["price"])
+                best_ask = float(sorted_asks[0]["price"])
+                mid_price = (best_bid + best_ask) / 2.0
+                spread = max(0.0, best_ask - best_bid)
+                bid_depth = sum(float(l.get("size", 0.0)) for l in sorted_bids[:5])
+                ask_depth = sum(float(l.get("size", 0.0)) for l in sorted_asks[:5])
+                imbalance = bid_depth / max(ask_depth, 0.001)
+            else:
+                best_bid = float(obs_meta.get("bid", 0.49))
+                best_ask = float(obs_meta.get("ask", 0.51))
+                mid_price = (best_bid + best_ask) / 2.0
+                spread = max(0.0, best_ask - best_bid)
+                imbalance = float(obs_meta.get("imbalance", obs_meta.get("imb", 0.0)))
+                if not orderbook and best_bid is not None and best_ask is not None:
+                    orderbook = {
+                        "bids": [{"price": best_bid, "size": 100.0}],
+                        "asks": [{"price": best_ask, "size": 100.0}],
+                    }
+
             if market_id not in market_price_history:
                 market_price_history[market_id] = []
             prices = market_price_history[market_id]
-            current_price = float(ask if ask is not None else 0.5)
-            prices.append(current_price)
+            prices.append(mid_price)
+
+            if market_id not in market_volume_history:
+                market_volume_history[market_id] = []
+            volumes = market_volume_history[market_id]
+            vol_val = float(obs.get("volume", 0.0) or (obs.get("trades") and sum(float(t.get("size", 0.0)) for t in obs["trades"])) or 100.0)
+            volumes.append(vol_val)
 
             # Mark open positions to executable Bid on subsequent observations
             for sid, acc in tournament.accounts.items():
@@ -196,20 +272,21 @@ class TournamentReplayRunner:
                 "domain": domain,
                 "category": category,
                 "orderbook": orderbook,
-                "bid": bid,
-                "ask": ask,
+                "bid": best_bid,
+                "ask": best_ask,
                 "spread": spread,
                 "imbalance": imbalance,
                 "resolution_rules_verified": obs.get("resolution_rules_verified", False),
             }
+            fair_prob = obs_meta.get("mc_p_win")
             if fair_prob is not None:
                 snapshot_metadata["fair_probability"] = float(fair_prob)
 
             snapshot = MarketSnapshot(
                 market_id=market_id,
                 prices=prices,
-                volumes=[float(x.get("size", 100.0)) for x in (obs.get("trades") or [{"size": 100.0}])],
-                current_price=current_price,
+                volumes=volumes,
+                current_price=mid_price,
                 days_left=5,
                 question=obs.get("resolution_criteria", ""),
                 metadata=snapshot_metadata,
@@ -246,27 +323,10 @@ class TournamentReplayRunner:
                 )
 
                 if fill_res["fill_status"] in ("filled", "partial"):
-                    if resolved_outcome is not None:
-                        exit_px = 1.0 if resolved_outcome == 1 else 0.0
-                        pnl = account.close_position(market_id, exit_px)
-                        trade_rec = {
-                            "timestamp": obs_ts,
-                            "strategy_id": sid,
-                            "market_id": market_id,
-                            "net_realized_pnl": pnl,
-                            "status": "settled",
-                            "category": category,
-                            "price_bucket": "0.30-0.50",
-                            "fee": fill_res.get("entry_fee", 0.0),
-                            "slippage": fill_res.get("entry_slippage", 0.0),
-                            "predicted_probability": sig.confidence,
-                            "won": pnl > 0,
-                        }
-                        system_a_trades[sid].append(trade_rec)
-                        # Feed ONLY settled trades into BanditBrain
-                        bandit.update_from_settlement(sid, trade_rec)
-                    else:
-                        account.mark_to_market(orderbook)
+                    if market_id in account.state.positions:
+                        account.state.positions[market_id]["entry_ts"] = obs_ts
+                        account.state.positions[market_id]["predicted_probability"] = sig.confidence
+                    account.mark_to_market(orderbook)
 
             # ---------------------------------------------------------------
             # System B: SharedPortfolioAllocator ($40 pool, MAX_OPEN_POSITIONS=1)
@@ -291,44 +351,68 @@ class TournamentReplayRunner:
 
             alloc_res = shared_allocator.evaluate_and_allocate(formatted_signals, orderbook)
             if alloc_res["status"] == "TRADED":
-                if resolved_outcome is not None and shared_allocator.open_position:
-                    exit_px = 1.0 if resolved_outcome == 1 else 0.0
-                    pnl = shared_allocator.close_open_position(exit_px)
-                    trade_rec = {
-                        "timestamp": obs_ts,
-                        "market_id": market_id,
-                        "net_realized_pnl": pnl,
-                        "status": "settled",
-                        "category": category,
-                        "fee": alloc_res["execution"].get("entry_fee", 0.0),
-                        "slippage": alloc_res["execution"].get("entry_slippage", 0.0),
-                        "predicted_probability": 0.6,
-                        "won": pnl > 0,
-                    }
-                    system_b_trades.append(trade_rec)
+                if shared_allocator.open_position:
+                    shared_allocator.open_position["entry_ts"] = obs_ts
+                    shared_allocator.open_position["predicted_probability"] = 0.6
             else:
-                shared_rejections.append({
-                    "timestamp": obs_ts,
-                    "market_id": market_id,
-                    "rejection_reasons": alloc_res.get("rejection_reasons", {}),
-                })
-                if shared_allocator.open_position and resolved_outcome is not None:
-                    exit_px = 1.0 if resolved_outcome == 1 else 0.0
-                    pnl = shared_allocator.close_open_position(exit_px)
-                    trade_rec = {
+                if alloc_res.get("rejection_reasons"):
+                    shared_rejections.append({
                         "timestamp": obs_ts,
                         "market_id": market_id,
+                        "rejection_reasons": alloc_res.get("rejection_reasons", {}),
+                    })
+                if shared_allocator.open_position:
+                    shared_allocator.mark_to_market(orderbook)
+
+        # -------------------------------------------------------------------
+        # Final Settlement Pass for remaining open positions
+        # -------------------------------------------------------------------
+        final_ts = observations[-1].get("observation_ts", datetime.now(timezone.utc).isoformat()) if observations else datetime.now(timezone.utc).isoformat()
+        for sid, acc in tournament.accounts.items():
+            positions_to_settle = []
+            for m_id, pos in acc.state.positions.items():
+                if m_id in settled_resolutions:
+                    outcome, resolved_ts = settled_resolutions[m_id]
+                    positions_to_settle.append((m_id, outcome, resolved_ts))
+            for m_id, outcome, resolved_ts in positions_to_settle:
+                pos = acc.state.positions.get(m_id)
+                if pos:
+                    exit_px = 1.0 if outcome == 1 else 0.0
+                    pnl = acc.close_position(m_id, exit_px)
+                    trade_rec = {
+                        "timestamp": resolved_ts or final_ts,
+                        "strategy_id": sid,
+                        "market_id": m_id,
                         "net_realized_pnl": pnl,
                         "status": "settled",
-                        "category": category,
-                        "fee": 0.0,
+                        "category": pos.get("category", "crypto"),
+                        "price_bucket": "0.30-0.50",
+                        "fee": pos.get("entry_fee", 0.0),
                         "slippage": 0.0,
-                        "predicted_probability": 0.6,
+                        "predicted_probability": pos.get("predicted_probability", 0.5),
                         "won": pnl > 0,
                     }
-                    system_b_trades.append(trade_rec)
-                elif shared_allocator.open_position:
-                    shared_allocator.mark_to_market(orderbook)
+                    system_a_trades[sid].append(trade_rec)
+                    bandit.update_from_settlement(sid, trade_rec)
+
+        if shared_allocator.open_position:
+            m_id = shared_allocator.open_position.get("market_id")
+            if m_id in settled_resolutions:
+                outcome, resolved_ts = settled_resolutions[m_id]
+                exit_px = 1.0 if outcome == 1 else 0.0
+                pnl = shared_allocator.close_open_position(exit_px)
+                trade_rec = {
+                    "timestamp": resolved_ts or final_ts,
+                    "market_id": m_id,
+                    "net_realized_pnl": pnl,
+                    "status": "settled",
+                    "category": shared_allocator.open_position.get("category", "crypto"),
+                    "fee": shared_allocator.open_position.get("entry_fee", 0.0),
+                    "slippage": 0.0,
+                    "predicted_probability": shared_allocator.open_position.get("predicted_probability", 0.6),
+                    "won": pnl > 0,
+                }
+                system_b_trades.append(trade_rec)
 
         # -------------------------------------------------------------------
         # Out-of-Sample Evaluation & Baselines
