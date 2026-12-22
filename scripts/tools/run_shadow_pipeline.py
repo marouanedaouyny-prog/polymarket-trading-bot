@@ -26,6 +26,8 @@ if str(repo_root) not in sys.path:
 
 from src.data.replay_store import ReplayStore
 from src.data.trace_importer import import_traces
+from src.data.historical_importer import import_history_files
+from src.trading.fair_value_feed import load_external_fair_probs
 import sys as _sys
 from pathlib import Path as _Path
 _this_dir = str(_Path(__file__).resolve().parent)
@@ -50,6 +52,8 @@ async def async_main() -> None:
     parser.add_argument("--include-crypto-updown", action="store_true", help="Include crypto up/down markets")
     parser.add_argument("--sync-resolutions", action="store_true", help="Sync resolved market outcomes")
     parser.add_argument("--import-traces", nargs="+", metavar="JSONL_FILE", help="Import JSONL trace files before running replay")
+    parser.add_argument("--import-history", nargs="+", metavar="HISTORY_FILE", help="Import historical settled files (.csv, .jsonl, .parquet) before running replay")
+    parser.add_argument("--fair-prob-file", type=str, default=None, help="Path to external JSON file mapping market_id -> fair_probability")
     parser.add_argument("--skip-record", action="store_true", help="Skip public recording; run replay and verdict only on existing DB")
     parser.add_argument("--stress-slippage-bps", type=float, default=0.0, help="Additional adverse slippage in basis points for stress testing (e.g., 5.0 for +5bps)")
     args = parser.parse_args()
@@ -58,14 +62,19 @@ async def async_main() -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     store = ReplayStore(db_path=str(db_path))
 
-    print("=== Step 1: Optional Trace Import ===")
+    print("=== Step 1: Optional Trace & History Import ===")
     if args.import_traces:
         results = import_traces(*args.import_traces, store=store)
         total_imported = sum(r["imported"] for r in results.values())
         total_skipped = sum(r["skipped"] for r in results.values())
         print(f"Trace import completed: imported={total_imported}, skipped={total_skipped}")
-    else:
-        print("No trace files specified for import.")
+    if args.import_history:
+        hist_results = import_history_files(args.import_history, store=store)
+        total_hist_imported = sum(r.get("imported", 0) for r in hist_results.values())
+        total_hist_skipped = sum(r.get("skipped", 0) for r in hist_results.values())
+        print(f"History import completed: imported={total_hist_imported}, skipped={total_hist_skipped}")
+    if not args.import_traces and not args.import_history:
+        print("No trace or history files specified for import.")
 
     print("\n=== Step 2: Public Market Recording & Resolution Sync ===")
     if args.skip_record:
@@ -82,7 +91,8 @@ async def async_main() -> None:
         )
 
     print("\n=== Step 3: Tournament Replay & Out-of-Sample Evaluation ===")
-    runner = TournamentReplayRunner(replay_store=store, output_dir=args.output_dir)
+    fair_probs = load_external_fair_probs(args.fair_prob_file)
+    runner = TournamentReplayRunner(replay_store=store, output_dir=args.output_dir, fair_probs=fair_probs)
     report = runner.run_replay(extra_slippage_bps=args.stress_slippage_bps)
 
     print("\n=== Step 4: Out-of-Sample Edge Verdict (Fail-Closed) ===")

@@ -163,11 +163,12 @@ class TournamentReplayRunner:
     updating BanditBrain with settled trades, and exporting reports.
     """
 
-    def __init__(self, replay_store: ReplayStore, output_dir: str = "data/results") -> None:
+    def __init__(self, replay_store: ReplayStore, output_dir: str = "data/results", fair_probs: Optional[Dict[str, float]] = None) -> None:
         self.replay_store = replay_store
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.extra_slippage_bps = 0.0
+        self.fair_probs = fair_probs or {}
 
     def run_replay(self, extra_slippage_bps: float = 0.0) -> Dict[str, Any]:
         """Execute the full replay simulation and generate reports."""
@@ -358,6 +359,8 @@ class TournamentReplayRunner:
             fair_prob = obs_meta.get("mc_p_win")
             if fair_prob is not None:
                 snapshot_metadata["fair_probability"] = float(fair_prob)
+            elif self.fair_probs and market_id in self.fair_probs:
+                snapshot_metadata["fair_probability"] = float(self.fair_probs[market_id])
 
             snapshot = MarketSnapshot(
                 market_id=market_id,
@@ -689,12 +692,13 @@ class TournamentReplayRunner:
         if isinstance(slippage_results, list):
             _slip_rows = slippage_results
         elif isinstance(slippage_results, dict):
-            _src = slippage_results.get("shared_portfolio", slippage_results)
-            if isinstance(_src, list):
-                _slip_rows = _src
-            elif isinstance(_src, dict):
-                for _k, _v in _src.items():
-                    if isinstance(_v, dict):
+            if "slippage_stress_test" in slippage_results and isinstance(slippage_results["slippage_stress_test"], list):
+                _slip_rows = slippage_results["slippage_stress_test"]
+            else:
+                for _k, _v in slippage_results.items():
+                    if isinstance(_v, list):
+                        _slip_rows.extend(_v)
+                    elif isinstance(_v, dict):
                         _slip_rows.append({"bps": _v.get("bps", _k), **_v})
         for r in _slip_rows:
             if isinstance(r, dict):

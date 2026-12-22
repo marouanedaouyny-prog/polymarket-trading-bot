@@ -840,3 +840,135 @@ def test_run_shadow_pipeline_no_clob_adapter_import():
     rep_content = reporting_path.read_text(encoding="utf-8")
     assert "import clob_adapter" not in rep_content
 
+
+def test_historical_importer_csv_jsonl(tmp_path):
+    from src.data.historical_importer import import_historical_file
+    db_file = tmp_path / "hist.db"
+    store = ReplayStore(db_path=str(db_file))
+
+    # Test CSV import
+    csv_file = tmp_path / "hist.csv"
+    csv_file.write_text(
+        "market_id,observation_ts,best_bid,best_ask,resolved_outcome,resolved_ts,question\n"
+        "m-hist-1,2026-12-21T10:00:00+00:00,0.40,0.45,1,2026-12-21T12:00:00+00:00,Historical Event\n",
+        encoding="utf-8"
+    )
+    res_csv = import_historical_file(str(csv_file), store)
+    assert res_csv["imported"] == 1
+
+    # Test JSONL import
+    jsonl_file = tmp_path / "hist.jsonl"
+    jsonl_file.write_text(
+        json.dumps({
+            "market_id": "m-hist-2",
+            "observation_ts": "2026-12-21T10:00:00+00:00",
+            "bid": 0.50,
+            "ask": 0.55,
+            "resolved_outcome": 0,
+            "resolved_ts": "2026-12-21T11:00:00+00:00",
+            "question": "Another Event"
+        }) + "\n",
+        encoding="utf-8"
+    )
+    res_jsonl = import_historical_file(str(jsonl_file), store)
+    assert res_jsonl["imported"] == 1
+
+    obs = list(store.iter_observations(include_resolved=True))
+    assert len(obs) == 2
+
+
+def test_fair_value_feed_black_scholes_and_json_loading(tmp_path):
+    from src.trading.fair_value_feed import estimate_binary_threshold_prob, load_external_fair_probs
+
+    # Valid BS probability
+    p_above = estimate_binary_threshold_prob(spot=100.0, strike=100.0, annualized_vol=0.5, time_to_expiry_years=0.1, direction="above")
+    assert p_above is not None
+    assert 0.0 <= p_above <= 1.0
+
+    p_below = estimate_binary_threshold_prob(spot=100.0, strike=100.0, annualized_vol=0.5, time_to_expiry_years=0.1, direction="below")
+    assert p_below is not None
+    assert abs((p_above + p_below) - 1.0) < 1e-6
+
+    # Fail closed on invalid inputs
+    assert estimate_binary_threshold_prob(spot=-10.0, strike=100.0, annualized_vol=0.5, time_to_expiry_years=0.1) is None
+    assert estimate_binary_threshold_prob(spot=100.0, strike=0.0, annualized_vol=0.5, time_to_expiry_years=0.1) is None
+    assert estimate_binary_threshold_prob(spot=100.0, strike=100.0, annualized_vol=-0.2, time_to_expiry_years=0.1) is None
+    assert estimate_binary_threshold_prob(spot=100.0, strike=100.0, annualized_vol=0.5, time_to_expiry_years=0.0) is None
+    assert estimate_binary_threshold_prob(spot=100.0, strike=100.0, annualized_vol=0.5, time_to_expiry_years=0.1, direction="invalid") is None
+
+    # External JSON loading
+    json_file = tmp_path / "fair_probs.json"
+    json_file.write_text(json.dumps({"mkt-1": 0.75, "mkt-2": 1.5, "mkt-3": 0.25}), encoding="utf-8")
+    loaded = load_external_fair_probs(str(json_file))
+    assert loaded == {"mkt-1": 0.75, "mkt-3": 0.25}
+    assert load_external_fair_probs(None) == {}
+
+
+def test_market_making_strategy_microprice_skew_half_spread():
+    from src.trading.strategy_families import MarketMakingStrategy
+    from src.trading.strategies import MarketSnapshot, Action
+
+    mm = MarketMakingStrategy()
+    snapshot = MarketSnapshot(
+        market_id="mm-1",
+        prices=[0.5, 0.5, 0.5],
+        volumes=[100, 100, 100],
+        current_price=0.5,
+        days_left=5,
+        metadata={
+            "current_inventory_usd": 2.0,
+            "realized_volatility": 0.1,
+            "signed_trade_flow": 0.2,
+            "orderbook": {
+                "bids": [{"price": 0.48, "size": 1000}],
+                "asks": [{"price": 0.52, "size": 1000}],
+            }
+        }
+    )
+    sig = mm.generate_signal(snapshot)
+    assert sig.action == Action.BUY
+    assert sig.metadata.get("is_maker") is True
+    assert "microprice" in sig.metadata
+    assert "half_spread" in sig.metadata
+
+
+def test_risk_circuit_breaker_six_loss_cooldown_and_sizing():
+    from src.trading.tournament import RiskCircuitBreaker
+
+    rcb = RiskCircuitBreaker(max_consecutive_losses=6, cooldown_seconds=3600, max_daily_loss_usd=2.0)
+    assert rcb.sizing_factor() == 1.0
+
+    # Record 6 losses
+    for _ in range(6):
+        rcb.record_result(-0.5)
+
+    assert rcb.consecutive_losses == 6
+    assert rcb.sizing_factor() == max(0.25, 0.8 ** 6)
+
+    # Check entry during cooldown (same timestamp)
+    rej = rcb.check_entry(obs_ts="2026-12-22T10:00:00+00:00")
+    assert rej is not None
+    assert "loss-streak cooldown" in rej
+
+    # Check entry after cooldown elapsed (> 3600s) but daily loss limit breached
+    rej2 = rcb.check_entry(obs_ts="2026-12-22T12:00:00+00:00")
+    assert rej2 is not None
+
+
+def test_compute_slippage_sensitivity_monotonic_degradation():
+    from src.trading.reporting import compute_slippage_sensitivity
+
+    trades = [
+        {"status": "settled", "won": True, "net_realized_pnl": 10.0},
+        {"status": "settled", "won": True, "net_realized_pnl": 5.0},
+        {"status": "settled", "won": False, "net_realized_pnl": -3.0},
+    ]
+    res = compute_slippage_sensitivity(trades, bps_levels=(0.0, 5.0, 10.0))
+    st = res["slippage_stress_test"]
+    assert len(st) == 3
+    pnl_0 = st[0]["net_realized_pnl"]
+    pnl_5 = st[1]["net_realized_pnl"]
+    pnl_10 = st[2]["net_realized_pnl"]
+    assert pnl_0 >= pnl_5 >= pnl_10
+
+
