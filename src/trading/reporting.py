@@ -239,6 +239,7 @@ class TournamentReplayRunner:
                     outcome, resolved_ts = settled_resolutions[m_id]
                     entry_ts = shared_allocator.open_position.get("entry_ts", obs_ts)
                     if resolved_ts <= obs_ts and resolved_ts >= entry_ts:
+                        open_pos = dict(shared_allocator.open_position)
                         exit_px = 1.0 if outcome == 1 else 0.0
                         pnl = shared_allocator.close_open_position(exit_px)
                         trade_rec = {
@@ -246,10 +247,10 @@ class TournamentReplayRunner:
                             "market_id": m_id,
                             "net_realized_pnl": pnl,
                             "status": "settled",
-                            "category": shared_allocator.open_position.get("category", category),
-                            "fee": shared_allocator.open_position.get("entry_fee", 0.0),
+                            "category": open_pos.get("category", category),
+                            "fee": open_pos.get("entry_fee", 0.0),
                             "slippage": 0.0,
-                            "predicted_probability": shared_allocator.open_position.get("predicted_probability", 0.6),
+                            "predicted_probability": open_pos.get("predicted_probability", 0.6),
                             "won": pnl > 0,
                         }
                         system_b_trades.append(trade_rec)
@@ -475,6 +476,7 @@ class TournamentReplayRunner:
             m_id = shared_allocator.open_position.get("market_id")
             if m_id in settled_resolutions:
                 outcome, resolved_ts = settled_resolutions[m_id]
+                open_pos = dict(shared_allocator.open_position)
                 exit_px = 1.0 if outcome == 1 else 0.0
                 pnl = shared_allocator.close_open_position(exit_px)
                 trade_rec = {
@@ -482,10 +484,10 @@ class TournamentReplayRunner:
                     "market_id": m_id,
                     "net_realized_pnl": pnl,
                     "status": "settled",
-                    "category": shared_allocator.open_position.get("category", "crypto"),
-                    "fee": shared_allocator.open_position.get("entry_fee", 0.0),
+                    "category": open_pos.get("category", "crypto"),
+                    "fee": open_pos.get("entry_fee", 0.0),
                     "slippage": 0.0,
-                    "predicted_probability": shared_allocator.open_position.get("predicted_probability", 0.6),
+                    "predicted_probability": open_pos.get("predicted_probability", 0.6),
                     "won": pnl > 0,
                 }
                 system_b_trades.append(trade_rec)
@@ -683,8 +685,23 @@ class TournamentReplayRunner:
 | bps | Net Realized PnL | Max Drawdown US$ |
 |-----|-----------------:|-----------------:|
 """
-        for r in slippage_results:
-            md_content += f"- **+{r['bps']} bps:** Net Realized PnL ${r['net_realized_pnl']:+.2f} | Max Drawdown ${r['max_drawdown_usd']:.2f}\n"
+        _slip_rows = []
+        if isinstance(slippage_results, list):
+            _slip_rows = slippage_results
+        elif isinstance(slippage_results, dict):
+            _src = slippage_results.get("shared_portfolio", slippage_results)
+            if isinstance(_src, list):
+                _slip_rows = _src
+            elif isinstance(_src, dict):
+                for _k, _v in _src.items():
+                    if isinstance(_v, dict):
+                        _slip_rows.append({"bps": _v.get("bps", _k), **_v})
+        for r in _slip_rows:
+            if isinstance(r, dict):
+                _bps_val = str(r.get("bps", "0")).replace("+", "").replace("bps", "").strip()
+                _pnl_val = float(r.get("net_realized_pnl", 0.0))
+                _dd_val = float(r.get("max_drawdown_usd", 0.0))
+                md_content += f"| +{_bps_val} bps | ${_pnl_val:+.2f} | ${_dd_val:.2f} |\n"
 
         md_content += """
 *Note: Stress test applies additional adverse slippage (bps/10000.0) to winning fill prices. Net PnL degrades monotonically with higher bps.*
