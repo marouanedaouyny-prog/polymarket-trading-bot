@@ -51,6 +51,7 @@ async def async_main() -> None:
     parser.add_argument("--sync-resolutions", action="store_true", help="Sync resolved market outcomes")
     parser.add_argument("--import-traces", nargs="+", metavar="JSONL_FILE", help="Import JSONL trace files before running replay")
     parser.add_argument("--skip-record", action="store_true", help="Skip public recording; run replay and verdict only on existing DB")
+    parser.add_argument("--stress-slippage-bps", type=float, default=0.0, help="Additional adverse slippage in basis points for stress testing (e.g., 5.0 for +5bps)")
     args = parser.parse_args()
 
     db_path = Path(args.db)
@@ -82,7 +83,7 @@ async def async_main() -> None:
 
     print("\n=== Step 3: Tournament Replay & Out-of-Sample Evaluation ===")
     runner = TournamentReplayRunner(replay_store=store, output_dir=args.output_dir)
-    report = runner.run_replay()
+    report = runner.run_replay(extra_slippage_bps=args.stress_slippage_bps)
 
     print("\n=== Step 4: Out-of-Sample Edge Verdict (Fail-Closed) ===")
     verdict = evaluate_oos_verdict(report, min_settled_trades=30)

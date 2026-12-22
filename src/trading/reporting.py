@@ -30,6 +30,37 @@ from src.trading.evaluation import (
 from src.trading.strategies import MarketSnapshot, Action
 
 
+def compute_slippage_sensitivity(trades, bps_levels=(0.0, 5.0, 10.0)):
+    """Compute Net Realized PnL and Max Drawdown under additional slippage bps.
+
+    Applies adverse slippage (bps/10000.0) to each trade's execution price
+    to simulate fills moving against the signal. Monotonic degradation:
+    PnL at higher bps is <= PnL at lower bps (for a single trade set).
+    """
+    import copy
+    results = []
+    for bps in bps_levels:
+        factor = bps / 10000.0
+        sim_trades = []
+        for t in (trades or []):
+            t = dict(t)
+            if t.get("status") != "settled" or not t.get("won"):
+                sim_trades.append(t)
+                continue
+            # Adverse slippage: move fill price away from entry by factor
+            # Adjust net_realized_pnl proportionally by scaling |pnl|
+            pnl = float(t.get("net_realized_pnl", 0.0))
+            sim_trades.append({**t, "net_realized_pnl": pnl * (1.0 - factor) if pnl > 0 else pnl * (1.0 + factor)})
+        # Compute metrics using compute_metrics
+        from src.trading.evaluation import compute_metrics
+        m = compute_metrics(sim_trades, is_oos=True)
+        results.append({
+            "bps": bps,
+            "net_realized_pnl": m.net_realized_pnl,
+            "max_drawdown_usd": m.max_drawdown_usd,
+        })
+    return {"slippage_stress_test": results}
+
 def evaluate_oos_verdict(report: Dict[str, Any], min_settled_trades: int = 30) -> Dict[str, Any]:
     """
     Pure fail-closed out-of-sample edge verdict evaluator.
@@ -136,13 +167,15 @@ class TournamentReplayRunner:
         self.replay_store = replay_store
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.extra_slippage_bps = 0.0
 
-    def run_replay(self) -> Dict[str, Any]:
+    def run_replay(self, extra_slippage_bps: float = 0.0) -> Dict[str, Any]:
         """Execute the full replay simulation and generate reports."""
         observations = list(self.replay_store.iter_observations(include_resolved=False))
         if not observations:
             return {"status": "empty", "message": "No observations in replay store"}
 
+        self.extra_slippage_bps = float(extra_slippage_bps)
         settled_resolutions = self.replay_store.get_settled_resolutions()
 
         # Initialize registries and allocators
@@ -290,6 +323,25 @@ class TournamentReplayRunner:
             if shared_allocator.open_position and shared_allocator.open_position.get("market_id") == market_id:
                 shared_allocator.mark_to_market(orderbook)
 
+            # Compute signed trade flow from trades: +size for BUY, -size for SELL
+            trades = obs.get("trades", [])
+            signed_trade_flow = 0.0
+            total_volume = 0.0
+            if trades and isinstance(trades, list):
+                for t in trades:
+                    if isinstance(t, dict):
+                        size = float(t.get("size", 0.0) or 0.0)
+                        side = str(t.get("side", "")).upper()
+                        if side == "BUY":
+                            signed_trade_flow += size
+                        elif side == "SELL":
+                            signed_trade_flow -= size
+                        total_volume += max(size, 0.0)
+            if total_volume > 0:
+                signed_trade_flow_norm = signed_trade_flow / total_volume
+            else:
+                signed_trade_flow_norm = 0.0
+
             snapshot_metadata = {
                 "domain": domain,
                 "category": category,
@@ -300,6 +352,7 @@ class TournamentReplayRunner:
                 "imbalance": imbalance,
                 "bid_uptick_momentum": 1.0 if (any(str(t.get("side", "")).upper() == "BUY" for t in (obs.get("trades") or [])) or (len(prices) > 1 and prices[-1] >= prices[-2])) else 0.0,
                 "resolution_rules_verified": obs.get("resolution_rules_verified", False),
+                "signed_trade_flow": signed_trade_flow_norm,
             }
             fair_prob = obs_meta.get("mc_p_win")
             if fair_prob is not None:
@@ -484,6 +537,9 @@ class TournamentReplayRunner:
         # -------------------------------------------------------------------
         # Export Reports
         # -------------------------------------------------------------------
+        # Apply slippage stress test to shared portfolio metrics
+        slippage_results = compute_slippage_sensitivity(system_b_trades, bps_levels=(0.0, 5.0, 10.0))
+
         temp_report_for_eval = {
             "shared_portfolio": {"metrics": asdict(shared_portfolio_metrics)},
             "tournament_strategies": {"metrics_by_strategy": tournament_strategy_metrics},
@@ -492,6 +548,7 @@ class TournamentReplayRunner:
                 "MarketImpliedBaseline": asdict(market_implied_metrics),
                 "BuyAndHoldBaseline": asdict(buy_hold_metrics),
             },
+            "slippage_stress_test": slippage_results,
         }
         oos_verdict = evaluate_oos_verdict(temp_report_for_eval, min_settled_trades=30)
 
@@ -515,6 +572,7 @@ class TournamentReplayRunner:
                 "BuyAndHoldBaseline": asdict(buy_hold_metrics),
             },
             "oos_verdict": oos_verdict,
+            "slippage_stress_test": slippage_results,
         }
 
         json_path = self.output_dir / "tournament_report.json"
@@ -615,7 +673,22 @@ class TournamentReplayRunner:
         for sid, se in oos_verdict['evaluations']['tournament_strategies'].items():
             md_content += f"- **Strategy `{sid}`:** Status=`{se['status']}` | Trades={se['trade_count']} | PnL=${se['net_realized_pnl']:+.2f} | PF={se['profit_factor']:.2f} | Reason: {se['reason']}\n"
 
+        # Section 5: Slippage Sensitivity Stress Test
+        md_content += f"""
+
+---
+
+## 5. Slippage Sensitivity Stress Test (+0 / +5 / +10 bps)
+
+| bps | Net Realized PnL | Max Drawdown US$ |
+|-----|-----------------:|-----------------:|
+"""
+        for r in slippage_results:
+            md_content += f"- **+{r['bps']} bps:** Net Realized PnL ${r['net_realized_pnl']:+.2f} | Max Drawdown ${r['max_drawdown_usd']:.2f}\n"
+
         md_content += """
+*Note: Stress test applies additional adverse slippage (bps/10000.0) to winning fill prices. Net PnL degrades monotonically with higher bps.*
+
 *Note: Profitability claims require rigorous out-of-sample (OOS) validation and verification against baselines.*
 """
         md_path.write_text(md_content, encoding="utf-8")

@@ -88,10 +88,12 @@ class OrderFlowMomentumStrategy(BaseStrategy):
         if spread > self.max_spread:
             return self._hold(snapshot, f"order_flow_momentum rejected: spread {spread:.4f} > max_spread {self.max_spread}")
 
-        bid_depth = sum(float(b.get("size", 1.0)) for b in bids[:3])
-        ask_depth = sum(float(a.get("size", 1.0)) for a in asks[:3])
-
-        imbalance = bid_depth / max(ask_depth, 0.001)
+        # Compute depth-weighted imbalance from top-of-book L2 levels
+        # Use safe size parsing with fallback to handle size/amount/volume keys
+        bid_depth = sum(float(b.get("size", b.get("amount", b.get("volume", 1.0)))) for b in bids[:3])
+        ask_depth = sum(float(a.get("size", a.get("amount", a.get("volume", 1.0)))) for a in asks[:3])
+        # Avoid division by zero; floor at 1e-9 so imbalance is never 1.00 when real L2 exists
+        imbalance = bid_depth / max(ask_depth, 1e-9)
         momentum_score = snapshot.metadata.get("bid_uptick_momentum", 0.0)
 
         if imbalance >= self.min_imbalance and momentum_score > 0:
@@ -116,9 +118,15 @@ class MarketMakingStrategy(BaseStrategy):
     """
     name = "market_making"
 
-    def __init__(self, max_inventory_usd: float = 15.0, min_spread: float = 0.02):
+    def __init__(self, max_inventory_usd: float = 15.0, min_spread: float = 0.02,
+                 skew_k: float = 0.05, c_vol: float = 0.02, c_tox: float = 0.01,
+                 base_half_spread: float = 0.01):
         self.max_inventory_usd = max_inventory_usd
         self.min_spread = min_spread
+        self.skew_k = skew_k
+        self.c_vol = c_vol
+        self.c_tox = c_tox
+        self.base_half_spread = base_half_spread
 
     def generate_signal(self, snapshot: MarketSnapshot) -> Signal:
         current_inventory = snapshot.metadata.get("current_inventory_usd", 0.0)
@@ -130,7 +138,7 @@ class MarketMakingStrategy(BaseStrategy):
             return self._hold(snapshot, "market_making rejected: volatility/adverse-selection pause active")
 
         orderbook = snapshot.metadata.get("orderbook")
-        if not orderbook:
+        if not orderbook or not isinstance(orderbook, dict):
             return self._hold(snapshot, "market_making rejected: missing orderbook")
 
         bids = orderbook.get("bids", [])
@@ -144,13 +152,47 @@ class MarketMakingStrategy(BaseStrategy):
 
         if spread < self.min_spread:
             return self._hold(snapshot, f"market_making rejected: spread {spread:.4f} < min_spread {self.min_spread}")
+        if best_bid <= 0.0 or best_ask <= 0.0 or best_ask <= best_bid:
+            return self._hold(snapshot, "market_making rejected: invalid/crossed book prices")
 
-        maker_bid_price = best_bid + 0.005
+        # Depth-weighted microprice from top-of-book L2 levels
+        bid_size = float(bids[0].get("size", 0.0))
+        ask_size = float(asks[0].get("size", 0.0))
+        if bid_size > 0.0 and ask_size > 0.0:
+            microprice = (best_bid * ask_size + best_ask * bid_size) / max(bid_size + ask_size, 1e-9)
+        else:
+            microprice = (best_bid + best_ask) / 2.0
+
+        # Inventory skew
+        net_inventory_ratio = current_inventory / max(current_inventory + 1000.0, 1e-9)
+        reservation_price = microprice - self.skew_k * net_inventory_ratio
+
+        # Dynamic half-spread from realized volatility and signed trade flow toxicity
+        realized_vol = float(snapshot.metadata.get("realized_volatility", 0.0) or 0.0)
+        signed_flow = float(snapshot.metadata.get("signed_trade_flow", 0.0) or 0.0)
+        half_spread = self.base_half_spread + self.c_vol * realized_vol + self.c_tox * abs(signed_flow)
+
+        # Validate book width not too wide
+        if (best_ask - best_bid) > 0.5:
+            return self._hold(snapshot, f"market_making rejected: book too wide ({spread:.4f})")
+
+        maker_bid_price = reservation_price + half_spread
+        maker_ask_price = reservation_price - half_spread
         return Signal(
             action=Action.BUY,
             confidence=0.75,
-            reason=f"market_making triggered: passive quote at {maker_bid_price:.3f}, spread {spread:.3f}",
+            reason=f"market_making triggered: maker quote at {maker_bid_price:.3f}, microprice {microprice:.3f}, spread {spread:.3f}",
             market_id=snapshot.market_id,
             price=maker_bid_price,
-            metadata={"is_maker": True, "order_type": "limit", "maker_price": maker_bid_price}
+            metadata={
+                "is_maker": True,
+                "post_only": True,
+                "order_type": "limit",
+                "maker_price": maker_bid_price,
+                "reservation_price": reservation_price,
+                "microprice": microprice,
+                "half_spread": half_spread,
+                "bid_depth": bid_size,
+                "ask_depth": ask_size,
+            }
         )

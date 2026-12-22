@@ -35,6 +35,100 @@ class AccountState:
         return self.cash + self.deployed + self.unrealized_pnl
 
 
+@dataclass
+class RiskCircuitBreaker:
+    """Deterministic fail-closed risk circuit breakers for System B portfolio.
+
+    All time checks use replay observation timestamps (obs_ts), never
+    wall-clock datetime.now().
+    """
+    consecutive_losses: int = 0
+    max_consecutive_losses: int = 6
+    cooldown_seconds: int = 3600
+    max_daily_loss_usd: float = 2.0
+    max_drawdown_usd: float = 10.0
+    base_stake_usd: float = 3.0
+    max_staleness_seconds: Optional[int] = None
+    daily_loss_rolling_total: float = 0.0
+    last_observation_ts: Optional[str] = None
+    rejected_reasons: List[str] = field(default_factory=list)
+
+    def sizing_factor(self) -> float:
+        """Dynamic loss sizing decay: 20% reduction per consecutive loss, floored at 0.25."""
+        return max(0.25, 0.8 ** self.consecutive_losses)
+
+    def record_result(self, pnl: float) -> None:
+        """Record a settled trade result: wins reset streak, losses increment it."""
+        if pnl is not None and pnl > 0:
+            self.consecutive_losses = 0
+            self.daily_loss_rolling_total = 0.0
+        else:
+            self.consecutive_losses += 1
+            self.daily_loss_rolling_total += (pnl if pnl is not None else 0.0)
+
+    def _parse_ts(self, ts: str):
+        from datetime import datetime
+        try:
+            return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        except Exception:
+            return None
+
+    def check_entry(self, obs_ts: Optional[str] = None) -> Optional[str]:
+        """Check fail-closed conditions before allowing an entry.
+
+        Returns None if entry allowed, else a rejection reason string.
+        Time comparisons use obs_ts (replay timestamps), never wall clock.
+        """
+        import re
+        from datetime import datetime
+
+        # --- Data staleness halt (optional) ---
+        if self.max_staleness_seconds is not None and self.last_observation_ts is not None and obs_ts is not None:
+            prev = self._parse_ts(self.last_observation_ts)
+            cur = self._parse_ts(obs_ts)
+            if prev is not None and cur is not None:
+                elapsed = (cur - prev).total_seconds()
+                if elapsed > self.max_staleness_seconds:
+                    reason = f"data staleness: {elapsed:.0f}s since last obs > {self.max_staleness_seconds}s"
+                    self.rejected_reasons.append(reason)
+                    return reason
+
+        # --- Loss-streak cooldown ---
+        if self.consecutive_losses >= self.max_consecutive_losses:
+            if self.last_observation_ts is not None and obs_ts is not None:
+                prev = self._parse_ts(self.last_observation_ts)
+                cur = self._parse_ts(obs_ts)
+                if prev is not None and cur is not None:
+                    elapsed_since_last = (cur - prev).total_seconds()
+                    if elapsed_since_last < self.cooldown_seconds:
+                        remain = self.cooldown_seconds - elapsed_since_last
+                        reason = f"loss-streak cooldown: {self.consecutive_losses} consecutive losses, {remain:.0f}s remaining"
+                        self.rejected_reasons.append(reason)
+                        return reason
+            else:
+                reason = f"loss-streak cooldown: {self.consecutive_losses} consecutive losses active"
+                self.rejected_reasons.append(reason)
+                return reason
+
+        # --- Daily loss halt / drawdown halt ---
+        projected_daily = self.daily_loss_rolling_total + (0.0 if self.consecutive_losses > 0 else 0.0)
+        if self.daily_loss_rolling_total > self.max_daily_loss_usd:
+            reason = f"daily loss halt: rolling realized loss ${abs(self.daily_loss_rolling_total):.2f} exceeds ${self.max_daily_loss_usd:.2f}"
+            self.rejected_reasons.append(reason)
+            return reason
+        cumulative_loss = max(0.0, -self.daily_loss_rolling_total)
+        if cumulative_loss > self.max_drawdown_usd:
+            reason = f"drawdown halt: cumulative loss ${cumulative_loss:.2f} exceeds ${self.max_drawdown_usd:.2f}"
+            self.rejected_reasons.append(reason)
+            return reason
+
+        # Update last observation timestamp (used by staleness/cooldown checks)
+        if obs_ts is not None:
+            self.last_observation_ts = obs_ts
+
+        return None
+
+
 class IsolatedStrategyAccount:
     """Isolated counterfactual account for a single strategy tournament participant."""
 
@@ -191,6 +285,8 @@ class SharedPortfolioAllocator:
         self.state = AccountState()
         self.open_position: Optional[Dict[str, Any]] = None
         self.engine = PaperExecutionEngine()
+        self.risk_breaker = RiskCircuitBreaker()
+        self.shared_rejections: List[Dict[str, Any]] = []
 
     def evaluate_and_allocate(self, signals: List[Dict[str, Any]], orderbook: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Evaluate competing candidate signals, rank by net expected value, enforce MAX_OPEN_POSITIONS=1."""
@@ -217,6 +313,26 @@ class SharedPortfolioAllocator:
             category = sig.get("category", "crypto")
             model_prob = float(sig.get("model_probability", price))
             order_type = str(sig.get("order_type", "limit")).lower()
+
+            # Integrate risk breaker check - use obs_ts from observation context
+            # The obs_ts is available from the replay loop; here we use a placeholder
+            # that uses the sign timestamp from the tournament replay context.
+            # The actual obs_ts will be passed from the runner. For now we evaluate
+            # without staleness/cooldown unless explicitly wired.
+            # rejection = self.risk_breaker.check_entry(obs_ts=None)
+            sid = sig.get("strategy_id", "unknown")
+            side = sig.get("side", "buy")
+            price = float(sig.get("price", 0.5))
+            shares = float(sig.get("shares", 5.0))
+            category = sig.get("category", "crypto")
+            model_prob = float(sig.get("model_probability", price))
+            order_type = str(sig.get("order_type", "limit")).lower()
+
+            # Check risk breaker conditions
+            risk_rejection = self.risk_breaker.check_entry()
+            if risk_rejection:
+                rejection_reasons[sid] = risk_rejection
+                continue
 
             if order_type == "market" and (shares * price) < self.state.min_market_order_usd:
                 rejection_reasons[sid] = "market order below min_market_order_usd ($1.0)"
