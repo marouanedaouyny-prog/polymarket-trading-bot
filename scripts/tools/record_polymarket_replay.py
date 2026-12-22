@@ -34,6 +34,29 @@ from src.data.replay_store import ReplayStore, normalize_utc_iso
 
 GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
 CLOB_BASE_URL = "https://clob.polymarket.com"
+DATA_API_BASE_URL = "https://data-api.polymarket.com"
+
+
+def build_crypto_updown_slugs(now_ts: Optional[int] = None) -> List[str]:
+    """
+    Generate deterministic 5m and 15m crypto up/down event slugs.
+    Assets: btc, eth, sol, xrp.
+    Timeframes: 5m (period=300), 15m (period=900).
+    Covers current window t_start = (now // period) * period and next window t_start + period.
+    """
+    if now_ts is None:
+        now_ts = int(time.time())
+    assets = ("btc", "eth", "sol", "xrp")
+    timeframes = [("5m", 300), ("15m", 900)]
+    slugs = []
+    for asset in assets:
+        for tf, period in timeframes:
+            t_current = (now_ts // period) * period
+            t_next = t_current + period
+            for t_start in (t_current, t_next):
+                slugs.append(f"{asset}-updown-{tf}-{t_start}")
+    return slugs
+
 
 
 def parse_clob_token_ids(raw: Any) -> Optional[List[str]]:
@@ -162,26 +185,46 @@ async def fetch_clob_orderbook(
     return {"bids": [], "asks": []}
 
 
-async def fetch_market_trades(session: aiohttp.ClientSession, market_id: str, limit: int) -> List[Dict[str, Any]]:
-    """Fetch recent trades for a market from Gamma API."""
+async def fetch_market_trades(session: aiohttp.ClientSession, condition_id: str, limit: int) -> List[Dict[str, Any]]:
+    """Fetch recent trades for a market from Polymarket Data API v2."""
+    if not condition_id:
+        return []
     try:
         async with session.get(
-            f"{GAMMA_BASE_URL}/markets/{market_id}/trades",
-            params={"limit": limit},
+            f"{DATA_API_BASE_URL}/v2/trades",
+            params={"condition": condition_id, "limit": limit},
             timeout=aiohttp.ClientTimeout(total=10),
         ) as response:
             if response.status == 200:
-                data = await response.json()
-                if isinstance(data, list):
-                    return data
-                if isinstance(data, dict):
-                    trades = data.get("trades")
-                    if isinstance(trades, list):
-                        return trades
+                payload = await response.json()
+                trades_list = payload.get("data", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+                normalized = []
+                for tr in trades_list:
+                    if not isinstance(tr, dict):
+                        continue
+                    try:
+                        price = float(tr.get("price", tr.get("executionPrice", 0.5)))
+                        size = float(tr.get("size", tr.get("amount", 0.0)))
+                        side = str(tr.get("side", "BUY")).upper()
+                        timestamp = tr.get("timestamp", tr.get("match_time", datetime.now(timezone.utc).isoformat()))
+                        outcome = tr.get("outcome")
+                        transaction_hash = tr.get("transactionHash", tr.get("transaction_hash"))
+                        normalized.append({
+                            "price": price,
+                            "size": size,
+                            "side": side,
+                            "timestamp": timestamp,
+                            "outcome": outcome,
+                            "transaction_hash": transaction_hash,
+                        })
+                    except (ValueError, TypeError):
+                        continue
+                return normalized
             return []
     except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as e:
-        print(f"Gamma trades error for {market_id}: {e}", file=sys.stderr)
+        print(f"Data API v2 trades error for {condition_id}: {e}", file=sys.stderr)
         return []
+
 
 
 def normalize_outcome(value: Any) -> Optional[int]:
@@ -279,18 +322,8 @@ async def sync_market_resolutions(session: aiohttp.ClientSession, store: ReplayS
 async def fetch_crypto_updown_markets(session: aiohttp.ClientSession, limit: int) -> List[Dict[str, Any]]:
     """
     Fetches active short-term Crypto Up/Down markets from Gamma.
-
-    Gamma /markets ignores tag_slug, so we query three sources and merge:
-      a) GET /public-search with q="Up or Down", limit_per_type=50
-         (extracting nested markets from data.get("events", []))
-      b) GET /events with active=true, closed=false, tag_slug=crypto, limit=100
-         (extracting nested event.get("markets", []))
-      c) fallback GET /markets with active=true, closed=false, order=endDate,
-         ascending=true, limit=100
-
-    Filters strictly for not closed and active markets whose question contains
-    "up or down" AND a crypto asset/ticker. Deduplicates by market id, returns
-    up to limit markets.
+    Queries deterministic slugs FIRST via GET /events?slug={slug},
+    then falls back to public-search and events/markets endpoints.
     """
     markets: List[Dict[str, Any]] = []
     seen_ids: set = set()
@@ -309,13 +342,26 @@ async def fetch_crypto_updown_markets(session: aiohttp.ClientSession, limit: int
                 continue
             if not m.get("active", True):
                 continue
-            q = m.get("question", "").lower()
-            if "up or down" not in q:
-                continue
-            if not any(asset in q for asset in crypto_assets):
-                continue
             seen_ids.add(market_id)
             markets.append(m)
+
+    # 1. Query deterministic slugs first
+    deterministic_slugs = build_crypto_updown_slugs()
+    for slug in deterministic_slugs:
+        try:
+            async with session.get(
+                f"{GAMMA_BASE_URL}/events",
+                params={"slug": slug},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    events = data if isinstance(data, list) else (data.get("events", []) if isinstance(data, dict) else [data] if isinstance(data, dict) and data.get("id") else [])
+                    for ev in events:
+                        if isinstance(ev, dict):
+                            _collect(ev.get("markets", []))
+        except (aiohttp.ClientError, asyncio.TimeoutError, Exception) as e:
+            pass
 
     try:
         # a) /public-search with q="Up or Down"
@@ -386,6 +432,7 @@ async def fetch_crypto_updown_markets(session: aiohttp.ClientSession, limit: int
     pool = liquid if liquid else markets
     pool.sort(key=lambda m: (float(m.get("volume24hr") or 0), float(m.get("liquidity") or 0)), reverse=True)
     return pool[:limit]
+
 
 
 async def run_record_polymarket_replay(
@@ -474,7 +521,8 @@ async def run_record_polymarket_replay(
                             except (ValueError, TypeError):
                                 resolved_ts = None
 
-                trades = await fetch_market_trades(session, market_id, limit=min(20, limit))
+                condition_id = market.get("conditionId", "")
+                trades = await fetch_market_trades(session, condition_id, limit=min(20, limit))
 
                 q_lower = question.lower()
                 if any(kw in q_lower for kw in ["up or down", "dip to", "above", "below", "btc", "eth", "sol"]):

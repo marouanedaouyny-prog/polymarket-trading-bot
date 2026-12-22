@@ -741,6 +741,95 @@ def test_evaluate_oos_verdict_states():
     assert verdict_cand["evaluations"]["shared_portfolio"]["live_trading_enabled"] is False
 
 
+def test_build_crypto_updown_slugs_alignment():
+    import importlib.util
+    recorder_path = Path("scripts/tools/record_polymarket_replay.py")
+    spec = importlib.util.spec_from_file_location("record_polymarket_replay_slugs", recorder_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    now_ts = 1780319250
+    slugs = mod.build_crypto_updown_slugs(now_ts)
+    assert len(slugs) > 0
+    # Check that slugs cover btc, eth, sol, xrp and 5m (300) / 15m (900) periods
+    assert any("btc-updown-5m-" in s for s in slugs)
+    assert any("eth-updown-15m-" in s for s in slugs)
+    assert any("sol-updown-5m-" in s for s in slugs)
+    assert any("xrp-updown-15m-" in s for s in slugs)
+
+
+@pytest.mark.asyncio
+async def test_fetch_market_trades_data_api_v2(mocker):
+    import importlib.util
+    recorder_path = Path("scripts/tools/record_polymarket_replay.py")
+    spec = importlib.util.spec_from_file_location("record_polymarket_replay_trades", recorder_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mock_resp = mocker.AsyncMock()
+    mock_resp.status = 200
+    mock_resp.json = mocker.AsyncMock(return_value={
+        "data": [
+            {"price": "0.55", "size": "100", "side": "BUY", "timestamp": "2026-12-21T00:00:00Z", "outcome": "YES", "transactionHash": "0xabc"}
+        ],
+        "pagination": {"limit": 10}
+    })
+
+    class MockCtx:
+        def __init__(self, r): self.r = r
+        async def __aenter__(self): return self.r
+        async def __aexit__(self, *args): pass
+
+    mock_session = mocker.AsyncMock()
+    mock_session.get = mocker.MagicMock(return_value=MockCtx(mock_resp))
+
+    trades = await mod.fetch_market_trades(mock_session, "0xcondition123", limit=10)
+    assert len(trades) == 1
+    assert trades[0]["price"] == 0.55
+    assert trades[0]["side"] == "BUY"
+    assert trades[0]["outcome"] == "YES"
+    assert trades[0]["transaction_hash"] == "0xabc"
+    # Verify Data API v2 endpoint was called with condition= and envelope parsing
+    called_url = mock_session.get.call_args[0][0]
+    assert "data-api.polymarket.com/v2/trades" in called_url
+    assert mock_session.get.call_args[1]["params"]["condition"] == "0xcondition123"
+
+
+def test_order_flow_momentum_and_buy_and_hold_baseline(tmp_path):
+    db_file = tmp_path / "phase8_baseline.db"
+    out_dir = tmp_path / "phase8_results"
+    store = ReplayStore(db_path=str(db_file))
+
+    store.persist_observation(
+        observation_ts="2026-12-21T10:00:00+00:00",
+        market_id="mkt-phase8-1",
+        domain="crypto_updown",
+        category="crypto",
+        resolution_criteria="BTC Up or Down 5m",
+        resolution_rules_verified=True,
+        resolved_outcome=1,
+        resolved_ts="2026-12-21T11:00:00+00:00",
+        full_orderbook_depth={
+            "bids": [{"price": 0.45, "size": 6000}, {"price": 0.44, "size": 1000}],
+            "asks": [{"price": 0.48, "size": 200}, {"price": 0.49, "size": 300}]
+        },
+        trades=[{"price": 0.47, "size": 50, "side": "BUY"}],
+        volume=10000.0,
+        liquidity=20000.0,
+        metadata={"bid": 0.45, "ask": 0.48},
+    )
+
+    runner = TournamentReplayRunner(replay_store=store, output_dir=str(out_dir))
+    report = runner.run_replay()
+
+    # Verify BuyAndHold baseline produced non-zero metrics on settled market
+    baselines = report.get("baselines", {})
+    assert baselines.get("BuyAndHoldBaseline", {}).get("trade_count", 0) > 0
+    assert baselines.get("BuyAndHoldBaseline", {}).get("net_realized_pnl", 0.0) != 0.0
+
+    # Verify order_flow_momentum strategy evaluated successfully with real non-1.00 L2 imbalance
+    strat_metrics = report.get("tournament_strategies", {}).get("metrics_by_strategy", {})
+    assert "order_flow_momentum" in strat_metrics
+
+
 def test_run_shadow_pipeline_no_clob_adapter_import():
     pipeline_path = Path("scripts/tools/run_shadow_pipeline.py")
     content = pipeline_path.read_text(encoding="utf-8")

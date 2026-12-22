@@ -226,28 +226,50 @@ class TournamentReplayRunner:
             # ---------------------------------------------------------------
             sorted_bids = []
             sorted_asks = []
-            if orderbook and orderbook.get("bids") and orderbook.get("asks"):
-                sorted_bids = sorted(orderbook["bids"], key=lambda x: float(x.get("price", 0.0)), reverse=True)
-                sorted_asks = sorted(orderbook["asks"], key=lambda x: float(x.get("price", 0.0)))
+            if orderbook and isinstance(orderbook, dict):
+                raw_bids = orderbook.get("bids", [])
+                raw_asks = orderbook.get("asks", [])
+                norm_bids = []
+                for b in raw_bids:
+                    if isinstance(b, dict):
+                        try:
+                            px = float(b.get("price", 0.0))
+                            sz = float(b.get("size", b.get("amount", b.get("volume", 1.0))))
+                            norm_bids.append({"price": px, "size": sz})
+                        except (ValueError, TypeError):
+                            continue
+                norm_asks = []
+                for a in raw_asks:
+                    if isinstance(a, dict):
+                        try:
+                            px = float(a.get("price", 0.0))
+                            sz = float(a.get("size", a.get("amount", a.get("volume", 1.0))))
+                            norm_asks.append({"price": px, "size": sz})
+                        except (ValueError, TypeError):
+                            continue
+                sorted_bids = sorted(norm_bids, key=lambda x: x["price"], reverse=True)
+                sorted_asks = sorted(norm_asks, key=lambda x: x["price"])
+                if sorted_bids or sorted_asks:
+                    orderbook = {"bids": sorted_bids, "asks": sorted_asks}
 
             if sorted_bids and sorted_asks:
                 best_bid = float(sorted_bids[0]["price"])
                 best_ask = float(sorted_asks[0]["price"])
                 mid_price = (best_bid + best_ask) / 2.0
                 spread = max(0.0, best_ask - best_bid)
-                bid_depth = sum(float(l.get("size", 0.0)) for l in sorted_bids[:5])
-                ask_depth = sum(float(l.get("size", 0.0)) for l in sorted_asks[:5])
+                bid_depth = sum(l["size"] for l in sorted_bids[:5])
+                ask_depth = sum(l["size"] for l in sorted_asks[:5])
                 imbalance = bid_depth / max(ask_depth, 0.001)
             else:
                 best_bid = float(obs_meta.get("bid", 0.49))
                 best_ask = float(obs_meta.get("ask", 0.51))
                 mid_price = (best_bid + best_ask) / 2.0
                 spread = max(0.0, best_ask - best_bid)
-                imbalance = float(obs_meta.get("imbalance", obs_meta.get("imb", 0.0)))
+                imbalance = float(obs_meta.get("imbalance", obs_meta.get("imb", 1.0)))
                 if not orderbook and best_bid is not None and best_ask is not None:
                     orderbook = {
-                        "bids": [{"price": best_bid, "size": 100.0}],
-                        "asks": [{"price": best_ask, "size": 100.0}],
+                        "bids": [{"price": best_bid, "size": float(obs_meta.get("b3", 100.0))}],
+                        "asks": [{"price": best_ask, "size": float(obs_meta.get("a3", 100.0))}],
                     }
 
             if market_id not in market_price_history:
@@ -276,6 +298,7 @@ class TournamentReplayRunner:
                 "ask": best_ask,
                 "spread": spread,
                 "imbalance": imbalance,
+                "bid_uptick_momentum": 1.0 if (any(str(t.get("side", "")).upper() == "BUY" for t in (obs.get("trades") or [])) or (len(prices) > 1 and prices[-1] >= prices[-2])) else 0.0,
                 "resolution_rules_verified": obs.get("resolution_rules_verified", False),
             }
             fair_prob = obs_meta.get("mc_p_win")
@@ -417,11 +440,28 @@ class TournamentReplayRunner:
         # -------------------------------------------------------------------
         # Out-of-Sample Evaluation & Baselines
         # -------------------------------------------------------------------
-        all_eval_observations = [
-            {"timestamp": t["timestamp"], "won": t["won"], "net_realized_pnl": t["net_realized_pnl"], "market_price": 0.5, "price": 0.5}
-            for t in system_b_trades
-        ]
-        train_obs, test_obs = split_chronological(all_eval_observations, train_frac=0.7)
+        baseline_eval_observations = []
+        for obs in observations:
+            m_id = obs.get("market_id")
+            if m_id in settled_resolutions:
+                outcome, resolved_ts = settled_resolutions[m_id]
+                won = (outcome == 1)
+                ob = obs.get("full_orderbook_depth", {})
+                bids = ob.get("bids", [])
+                asks = ob.get("asks", [])
+                px = float(asks[0]["price"]) if asks else (float(bids[0]["price"]) if bids else 0.5)
+                baseline_eval_observations.append({
+                    "timestamp": obs.get("observation_ts", resolved_ts),
+                    "won": won,
+                    "price": px,
+                    "market_price": px,
+                })
+        if not baseline_eval_observations and system_b_trades:
+            baseline_eval_observations = [
+                {"timestamp": t["timestamp"], "won": t["won"], "price": 0.5, "market_price": 0.5}
+                for t in system_b_trades
+            ]
+        train_obs, test_obs = split_chronological(baseline_eval_observations, train_frac=0.7)
 
         no_trade_metrics = NoTradeBaseline().evaluate(test_obs)
         market_implied_metrics = MarketImpliedBaseline().evaluate(test_obs)

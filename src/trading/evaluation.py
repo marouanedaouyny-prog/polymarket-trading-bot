@@ -157,8 +157,10 @@ class MarketImpliedBaseline:
     def evaluate(self, observations: List[Dict[str, Any]]) -> EvaluationMetrics:
         trades = []
         for obs in observations:
-            pnl = 0.0 if obs.get("won", False) else -0.5
-            trades.append({"net_realized_pnl": pnl, "predicted_probability": obs.get("market_price", 0.5), "won": obs.get("won", False)})
+            won = obs.get("won", False)
+            px = obs.get("price", obs.get("market_price", 0.5))
+            pnl = (1.0 - px) if won else -px
+            trades.append({"net_realized_pnl": pnl, "predicted_probability": px, "won": won})
         return compute_metrics(trades, is_oos=True)
 
 
@@ -168,6 +170,8 @@ class BuyAndHoldBaseline:
         trades = []
         for obs in observations:
             won = obs.get("won", False)
-            pnl = (1.0 - obs.get("price", 0.5)) if won else -obs.get("price", 0.5)
+            px = obs.get("price", 0.5)
+            pnl = (1.0 - px) if won else -px
             trades.append({"net_realized_pnl": pnl, "predicted_probability": 1.0, "won": won})
         return compute_metrics(trades, is_oos=True)
+
