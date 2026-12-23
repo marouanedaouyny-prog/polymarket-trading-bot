@@ -1035,7 +1035,82 @@ def test_v21_settled_trades_report_nonzero_fill_rate_across_markets(tmp_path):
         )
     runner = TournamentReplayRunner(replay_store=store, output_dir=str(tmp_path / "out"))
     report = runner.run_replay()
-    mm = report["tournament_strategies"]["market_making"]
+    mm = report["tournament_strategies"]["metrics_by_strategy"]["market_making"]
     assert mm["trade_count"] >= 5
     assert mm["unsettled_exposure_usd"] == 0.0
     assert mm["fill_rate"] > 0.0
+
+
+def test_v22_order_flow_momentum_not_hijacked_by_momentum(tmp_path):
+    """Regression: order_flow_momentum signals must be attributed to order_flow_momentum, never momentum."""
+    from src.data.replay_store import ReplayStore
+    from src.trading.reporting import TournamentReplayRunner
+
+    db = tmp_path / "v22_attr.db"
+    store = ReplayStore(str(db))
+    ob = {
+        "bids": [{"price": 0.48, "size": 500.0}],
+        "asks": [{"price": 0.50, "size": 100.0}],
+    }
+    store.persist_observation(
+        observation_ts="2026-01-01T00:00:00+00:00",
+        market_id="crypto_btc_1",
+        domain="crypto_updown",
+        resolution_criteria="Bitcoin Up or Down 15m",
+        resolved_outcome=1,
+        resolved_ts="2026-01-01T00:15:00+00:00",
+        full_orderbook_depth=ob,
+        metadata={"fair_probability": 0.72},
+    )
+    runner = TournamentReplayRunner(replay_store=store, output_dir=str(tmp_path / "out"))
+    report = runner.run_replay()
+    by_strat = report["tournament_strategies"]["metrics_by_strategy"]
+    assert by_strat["order_flow_momentum"]["trade_count"] == 1
+    assert by_strat["momentum"]["trade_count"] == 0
+    assert "statistical_validation" in report
+
+
+def test_v22_walk_forward_and_bootstrap_statistics():
+    """Verify chronological 60/40 IS/OOS split and deterministic bootstrap significance."""
+    from src.trading.evaluation import compute_walk_forward_and_bootstrap
+
+    winning_trades = [
+        {"timestamp": f"2026-01-01T00:{i:02d}:00+00:00", "status": "settled", "net_realized_pnl": 0.80, "won": True, "predicted_probability": 0.7}
+        for i in range(40)
+    ]
+    sv = compute_walk_forward_and_bootstrap(winning_trades, split_ratio=0.6, n_bootstrap=500, seed=42)
+    assert sv["total_trades"] == 40
+    assert sv["is_trades"] == 24
+    assert sv["oos_trades"] == 16
+    assert sv["ci_95_low"] > 0.0
+    assert sv["p_value_positive"] == 0.0
+    assert sv["statistically_significant"] is True
+
+
+def test_v22_spot_black_scholes_order_flow_alpha():
+    """Verify OrderFlowMomentumStrategy triggers BUY/SELL on causal Spot-vs-CLOB Black-Scholes edge and rejects tails."""
+    from src.trading.strategies import MarketSnapshot, Action
+    from src.trading.strategy_families import OrderFlowMomentumStrategy
+
+    strat = OrderFlowMomentumStrategy()
+    ob = {"bids": [{"price": 0.48, "size": 150.0}], "asks": [{"price": 0.50, "size": 150.0}]}
+    snap_yes = MarketSnapshot(
+        market_id="btc_15m",
+        prices=[0.49, 0.49],
+        volumes=[100.0, 120.0],
+        current_price=0.49,
+        question="BTC Up or Down",
+        metadata={"orderbook": ob, "fair_probability": 0.70, "signed_trade_flow": 0.1},
+    )
+    sig = strat.generate_signal(snap_yes)
+    assert sig.action == Action.BUY
+
+    snap_tail = MarketSnapshot(
+        market_id="btc_15m",
+        prices=[0.92],
+        volumes=[100.0],
+        current_price=0.92,
+        question="BTC Up or Down",
+        metadata={"orderbook": {"bids": [{"price": 0.91, "size": 500.0}], "asks": [{"price": 0.93, "size": 50.0}]}, "fair_probability": 0.98},
+    )
+    assert strat.generate_signal(snap_tail).action == Action.HOLD

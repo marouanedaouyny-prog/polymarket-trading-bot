@@ -87,17 +87,48 @@ class OrderFlowMomentumStrategy(BaseStrategy):
 
         if spread > self.max_spread:
             return self._hold(snapshot, f"order_flow_momentum rejected: spread {spread:.4f} > max_spread {self.max_spread}")
+        if best_ask < 0.15 or best_ask > 0.85:
+            return self._hold(snapshot, f"order_flow_momentum rejected: extreme binary price {best_ask:.3f}")
 
         # Compute depth-weighted imbalance from top-of-book L2 levels
-        # Use safe size parsing with fallback to handle size/amount/volume keys
         bid_depth = sum(float(b.get("size", b.get("amount", b.get("volume", 1.0)))) for b in bids[:3])
         ask_depth = sum(float(a.get("size", a.get("amount", a.get("volume", 1.0)))) for a in asks[:3])
-        # Avoid division by zero; floor at 1e-9 so imbalance is never 1.00 when real L2 exists
         imbalance = bid_depth / max(ask_depth, 1e-9)
-        momentum_score = snapshot.metadata.get("bid_uptick_momentum", 0.0)
+        momentum_score = float(snapshot.metadata.get("bid_uptick_momentum", 0.0) or 0.0)
+        signed_flow = float(snapshot.metadata.get("signed_trade_flow", 0.0) or 0.0)
+        fair_prob = snapshot.metadata.get("fair_probability")
+
+        # Causal Spot-vs-CLOB Black-Scholes fair-value edge when real spot feed is attached
+        if fair_prob is not None:
+            fp = float(fair_prob)
+            fee_yes = FeeCalculator.fee(1.0, best_ask, category="crypto", is_maker=False)
+            net_edge_yes = fp - (best_ask + fee_yes)
+            no_ask = min(0.99, max(0.01, 1.0 - best_bid))
+            fee_no = FeeCalculator.fee(1.0, no_ask, category="crypto", is_maker=False)
+            net_edge_no = (1.0 - fp) - (no_ask + fee_no)
+
+            if net_edge_yes >= 0.05 and (imbalance >= 1.0 or signed_flow >= 0.0 or momentum_score > 0):
+                return Signal(
+                    action=Action.BUY,
+                    confidence=min(0.95, max(0.55, fp)),
+                    reason=f"order_flow_momentum triggered: spot_edge_yes {net_edge_yes:+.3f}, fair={fp:.3f}, imb={imbalance:.2f}",
+                    market_id=snapshot.market_id,
+                    price=best_ask,
+                    metadata={"imbalance": imbalance, "spread": spread, "momentum": momentum_score, "fair_prob": fp, "net_edge": net_edge_yes},
+                )
+            if net_edge_no >= 0.05 and (imbalance <= 1.0 or signed_flow <= 0.0 or momentum_score <= 0):
+                return Signal(
+                    action=Action.SELL,
+                    confidence=min(0.95, max(0.55, 1.0 - fp)),
+                    reason=f"order_flow_momentum triggered: spot_edge_no {net_edge_no:+.3f}, fair={fp:.3f}, imb={imbalance:.2f}",
+                    market_id=snapshot.market_id,
+                    price=best_bid,
+                    metadata={"imbalance": imbalance, "spread": spread, "momentum": momentum_score, "fair_prob": fp, "net_edge": net_edge_no},
+                )
+            return self._hold(snapshot, f"order_flow_momentum rejected: spot edge too small (yes={net_edge_yes:+.3f}, no={net_edge_no:+.3f})")
 
         if imbalance >= self.min_imbalance and momentum_score > 0:
-            confidence = min(1.0, 0.65 + (imbalance - self.min_imbalance) * 0.1)
+            confidence = min(0.95, 0.65 + (imbalance - self.min_imbalance) * 0.1)
             return Signal(
                 action=Action.BUY,
                 confidence=confidence,
@@ -172,9 +203,11 @@ class MarketMakingStrategy(BaseStrategy):
         signed_flow = float(snapshot.metadata.get("signed_trade_flow", 0.0) or 0.0)
         half_spread = self.base_half_spread + self.c_vol * realized_vol + self.c_tox * abs(signed_flow)
 
-        # Validate book width not too wide
+        # Validate book width not too wide & avoid binary adverse-selection tails
         if (best_ask - best_bid) > 0.5:
             return self._hold(snapshot, f"market_making rejected: book too wide ({spread:.4f})")
+        if microprice < 0.18 or microprice > 0.82:
+            return self._hold(snapshot, f"market_making rejected: binary tail microprice {microprice:.3f}")
 
         maker_bid_price = reservation_price + half_spread
         maker_ask_price = reservation_price - half_spread

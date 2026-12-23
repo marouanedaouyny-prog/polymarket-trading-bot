@@ -175,3 +175,77 @@ class BuyAndHoldBaseline:
             trades.append({"net_realized_pnl": pnl, "predicted_probability": 1.0, "won": won})
         return compute_metrics(trades, is_oos=True)
 
+
+
+def compute_walk_forward_and_bootstrap(
+    trades: List[Dict[str, Any]],
+    split_ratio: float = 0.6,
+    n_bootstrap: int = 1000,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """
+    Chronological Walk-Forward split (In-Sample vs Out-of-Sample) + deterministic
+    bootstrap 95% confidence interval and one-sided p-value on settled trade PnL.
+    """
+    import random
+
+    settled = [
+        dict(t) for t in (trades or [])
+        if t.get("status", "settled") == "settled"
+    ]
+    settled.sort(key=lambda x: str(x.get("timestamp", "")))
+    n = len(settled)
+    if n == 0:
+        return {
+            "total_trades": 0,
+            "is_trades": 0,
+            "oos_trades": 0,
+            "is_pnl": 0.0,
+            "oos_pnl": 0.0,
+            "is_pf": 0.0,
+            "oos_pf": 0.0,
+            "oos_win_rate": 0.0,
+            "mean_pnl": 0.0,
+            "ci_95_low": 0.0,
+            "ci_95_high": 0.0,
+            "p_value_positive": 1.0,
+            "statistically_significant": False,
+        }
+
+    cut = max(1, min(n - 1, int(n * split_ratio))) if n >= 2 else n
+    is_slice = settled[:cut]
+    oos_slice = settled[cut:] if n >= 2 else []
+
+    is_m = compute_metrics(is_slice, is_oos=False)
+    oos_m = compute_metrics(oos_slice, is_oos=True) if oos_slice else EvaluationMetrics(is_oos=True)
+
+    pnls = [float(t.get("net_realized_pnl", t.get("pnl", 0.0))) for t in settled]
+    mean_pnl = sum(pnls) / n
+
+    rng = random.Random(seed)
+    boot_means: List[float] = []
+    for _ in range(n_bootstrap):
+        sample_sum = 0.0
+        for _ in range(n):
+            sample_sum += pnls[rng.randrange(n)]
+        boot_means.append(sample_sum / n)
+    boot_means.sort()
+    ci_low = boot_means[int(0.025 * n_bootstrap)]
+    ci_high = boot_means[min(n_bootstrap - 1, int(0.975 * n_bootstrap))]
+    p_val = sum(1 for bm in boot_means if bm <= 0.0) / n_bootstrap
+
+    return {
+        "total_trades": n,
+        "is_trades": len(is_slice),
+        "oos_trades": len(oos_slice),
+        "is_pnl": round(is_m.net_realized_pnl, 4),
+        "oos_pnl": round(oos_m.net_realized_pnl, 4),
+        "is_pf": round(is_m.profit_factor, 4),
+        "oos_pf": round(oos_m.profit_factor, 4),
+        "oos_win_rate": round(oos_m.win_rate, 4),
+        "mean_pnl": round(mean_pnl, 4),
+        "ci_95_low": round(ci_low, 4),
+        "ci_95_high": round(ci_high, 4),
+        "p_value_positive": round(p_val, 4),
+        "statistically_significant": bool(n >= 30 and ci_low > 0.0 and p_val < 0.05 and oos_m.net_realized_pnl > 0.0),
+    }

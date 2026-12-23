@@ -381,13 +381,15 @@ class TournamentReplayRunner:
             # System A: StrategyTournament (Independent counterfactual accounts)
             # ---------------------------------------------------------------
             for sig in signals:
-                sid = "momentum"
-                for candidate_id in strategy_ids:
-                    if candidate_id in sig.reason.lower() or candidate_id == sig.metadata.get("strategy_id"):
-                        sid = candidate_id
-                        break
-                if sid not in strategy_ids:
+                meta_sid = (sig.metadata or {}).get("strategy_id")
+                if meta_sid in strategy_ids:
+                    sid = meta_sid
+                else:
                     sid = strategy_ids[0] if strategy_ids else "momentum"
+                    for candidate_id in sorted(strategy_ids, key=len, reverse=True):
+                        if candidate_id in sig.reason.lower():
+                            sid = candidate_id
+                            break
 
                 account = tournament.get_account(sid)
                 if market_id in account.state.positions:
@@ -395,8 +397,10 @@ class TournamentReplayRunner:
                     continue
                 side = "buy" if sig.action == Action.BUY else "sell"
                 shares = 5.0
+                is_maker_sig = bool((sig.metadata or {}).get("is_maker", False))
                 price = sig.price
-                is_maker_sig = bool(sig.metadata.get("is_maker", False))
+                if not is_maker_sig and sorted_bids and sorted_asks:
+                    price = max(sig.price, best_ask) if side == "buy" else min(sig.price, best_bid)
 
                 fill_res = account.simulate_trade(
                     market_id=market_id,
@@ -412,7 +416,9 @@ class TournamentReplayRunner:
                 if fill_res["fill_status"] in ("filled", "partial"):
                     if market_id in account.state.positions:
                         account.state.positions[market_id]["entry_ts"] = obs_ts
-                        account.state.positions[market_id]["predicted_probability"] = sig.confidence
+                        _fp = (sig.metadata or {}).get("fair_prob", (sig.metadata or {}).get("fair_probability"))
+                        _raw_p = float(_fp) if _fp is not None else float(mid_price if side == "buy" else (1.0 - mid_price))
+                        account.state.positions[market_id]["predicted_probability"] = min(0.95, max(0.05, _raw_p))
                     account.mark_to_market(orderbook)
 
             # ---------------------------------------------------------------
@@ -420,20 +426,29 @@ class TournamentReplayRunner:
             # ---------------------------------------------------------------
             formatted_signals = []
             for sig in signals:
-                sid = "momentum"
-                for candidate_id in strategy_ids:
-                    if candidate_id in sig.reason.lower() or candidate_id == sig.metadata.get("strategy_id"):
-                        sid = candidate_id
-                        break
+                meta_sid = (sig.metadata or {}).get("strategy_id")
+                if meta_sid in strategy_ids:
+                    sid = meta_sid
+                else:
+                    sid = strategy_ids[0] if strategy_ids else "momentum"
+                    for candidate_id in sorted(strategy_ids, key=len, reverse=True):
+                        if candidate_id in sig.reason.lower():
+                            sid = candidate_id
+                            break
+                side_b = "buy" if sig.action == Action.BUY else "sell"
+                is_maker_b = bool((sig.metadata or {}).get("is_maker", False))
+                px_b = sig.price
+                if not is_maker_b and sorted_bids and sorted_asks:
+                    px_b = max(sig.price, best_ask) if side_b == "buy" else min(sig.price, best_bid)
                 formatted_signals.append({
                     "strategy_id": sid,
                     "market_id": market_id,
-                    "side": "buy" if sig.action == Action.BUY else "sell",
-                    "price": sig.price,
+                    "side": side_b,
+                    "price": px_b,
                     "shares": 5.0,
                     "category": category,
-                    "model_probability": sig.confidence,
-                    "is_maker": bool(sig.metadata.get("is_maker", False)),
+                    "model_probability": min(0.95, max(0.05, float((sig.metadata or {}).get("fair_prob", sig.confidence)))),
+                    "is_maker": is_maker_b,
                     "order_type": "limit",
                 })
 
@@ -717,10 +732,43 @@ class TournamentReplayRunner:
                 _dd_val = float(r.get("max_drawdown_usd", 0.0))
                 md_content += f"| +{_bps_val} bps | ${_pnl_val:+.4f} | ${_dd_val:.4f} |\n"
 
+        from src.trading.evaluation import compute_walk_forward_and_bootstrap
+        stat_validation = {
+            "shared_portfolio": compute_walk_forward_and_bootstrap(system_b_trades),
+            "tournament_strategies": {
+                sid: compute_walk_forward_and_bootstrap(system_a_trades.get(sid, []))
+                for sid in strategy_ids
+            },
+        }
+        report_json["statistical_validation"] = stat_validation
+        json_path.write_text(json.dumps(report_json, indent=2), encoding="utf-8")
+
         md_content += """
 *Note: Stress test applies additional adverse slippage (bps/10000.0) to winning fill prices. Net PnL degrades monotonically with higher bps.*
 
-*Note: Profitability claims require rigorous out-of-sample (OOS) validation and verification against baselines.*
+---
+
+## 6. Walk-Forward Split (60/40 IS vs OOS) & Bootstrap Significance (95% CI)
+
+| Entity | Total Trades | IS PnL (60%) | OOS PnL (40%) | OOS PF | Mean PnL [95% CI] | p-value | Significant? |
+|--------|-------------:|-------------:|--------------:|-------:|-------------------|--------:|--------------|
+"""
+        sb_sv = stat_validation["shared_portfolio"]
+        md_content += (
+            f"| `shared_portfolio` | {sb_sv['total_trades']} | ${sb_sv['is_pnl']:+.2f} | ${sb_sv['oos_pnl']:+.2f} "
+            f"| {sb_sv['oos_pf']:.2f} | ${sb_sv['mean_pnl']:+.3f} [${sb_sv['ci_95_low']:+.3f}, ${sb_sv['ci_95_high']:+.3f}] "
+            f"| {sb_sv['p_value_positive']:.3f} | {'YES' if sb_sv['statistically_significant'] else 'NO'} |\n"
+        )
+        for sid, sv in stat_validation["tournament_strategies"].items():
+            if sv["total_trades"] > 0:
+                md_content += (
+                    f"| `{sid}` | {sv['total_trades']} | ${sv['is_pnl']:+.2f} | ${sv['oos_pnl']:+.2f} "
+                    f"| {sv['oos_pf']:.2f} | ${sv['mean_pnl']:+.3f} [${sv['ci_95_low']:+.3f}, ${sv['ci_95_high']:+.3f}] "
+                    f"| {sv['p_value_positive']:.3f} | {'YES' if sv['statistically_significant'] else 'NO'} |\n"
+                )
+
+        md_content += """
+*Note: Profitability claims require rigorous out-of-sample (OOS) validation, positive bootstrap 95% CI (p < 0.05), and verification against baselines.*
 """
         md_path.write_text(md_content, encoding="utf-8")
 
