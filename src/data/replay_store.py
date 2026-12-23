@@ -219,6 +219,26 @@ class ReplayStore:
                 ):
                     record["resolved_outcome"] = None
 
+            if not isinstance(record.get("full_orderbook_depth"), dict):
+                _raw_ob = record.get("full_orderbook_depth_json")
+                if isinstance(_raw_ob, str) and _raw_ob.strip():
+                    try:
+                        _parsed_ob = json.loads(_raw_ob)
+                        record["full_orderbook_depth"] = _parsed_ob if isinstance(_parsed_ob, dict) else {}
+                    except Exception:
+                        record["full_orderbook_depth"] = {}
+                else:
+                    record["full_orderbook_depth"] = {}
+            if not isinstance(record.get("trades"), list):
+                _raw_tr = record.get("trades_json")
+                if isinstance(_raw_tr, str) and _raw_tr.strip():
+                    try:
+                        _parsed_tr = json.loads(_raw_tr)
+                        record["trades"] = _parsed_tr if isinstance(_parsed_tr, list) else []
+                    except Exception:
+                        record["trades"] = []
+                else:
+                    record["trades"] = []
             yield record
 
     def persist_from_jsonl(self, jsonl_path: str):
