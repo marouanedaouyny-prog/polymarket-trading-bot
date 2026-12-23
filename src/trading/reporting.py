@@ -224,6 +224,7 @@ class TournamentReplayRunner:
                             "market_id": m_id,
                             "net_realized_pnl": pnl,
                             "status": "settled",
+                        "fill_status": "filled",
                             "category": pos.get("category", category),
                             "price_bucket": "0.30-0.50",
                             "fee": pos.get("entry_fee", 0.0),
@@ -248,6 +249,7 @@ class TournamentReplayRunner:
                             "market_id": m_id,
                             "net_realized_pnl": pnl,
                             "status": "settled",
+                        "fill_status": "filled",
                             "category": open_pos.get("category", category),
                             "fee": open_pos.get("entry_fee", 0.0),
                             "slippage": 0.0,
@@ -368,7 +370,7 @@ class TournamentReplayRunner:
                 volumes=volumes,
                 current_price=mid_price,
                 days_left=5,
-                question=obs.get("resolution_criteria", ""),
+                question=obs.get("resolution_criteria") or "",
                 metadata=snapshot_metadata,
             )
 
@@ -388,9 +390,13 @@ class TournamentReplayRunner:
                     sid = strategy_ids[0] if strategy_ids else "momentum"
 
                 account = tournament.get_account(sid)
+                if market_id in account.state.positions:
+                    account.mark_to_market(orderbook)
+                    continue
                 side = "buy" if sig.action == Action.BUY else "sell"
                 shares = 5.0
                 price = sig.price
+                is_maker_sig = bool(sig.metadata.get("is_maker", False))
 
                 fill_res = account.simulate_trade(
                     market_id=market_id,
@@ -399,6 +405,7 @@ class TournamentReplayRunner:
                     price=price,
                     orderbook=orderbook,
                     category=category,
+                    is_maker=is_maker_sig,
                     order_type="limit",
                 )
 
@@ -426,6 +433,7 @@ class TournamentReplayRunner:
                     "shares": 5.0,
                     "category": category,
                     "model_probability": sig.confidence,
+                    "is_maker": bool(sig.metadata.get("is_maker", False)),
                     "order_type": "limit",
                 })
 
@@ -465,6 +473,7 @@ class TournamentReplayRunner:
                         "market_id": m_id,
                         "net_realized_pnl": pnl,
                         "status": "settled",
+                        "fill_status": "filled",
                         "category": pos.get("category", "crypto"),
                         "price_bucket": "0.30-0.50",
                         "fee": pos.get("entry_fee", 0.0),
@@ -487,6 +496,7 @@ class TournamentReplayRunner:
                     "market_id": m_id,
                     "net_realized_pnl": pnl,
                     "status": "settled",
+                        "fill_status": "filled",
                     "category": open_pos.get("category", "crypto"),
                     "fee": open_pos.get("entry_fee", 0.0),
                     "slippage": 0.0,
@@ -705,7 +715,7 @@ class TournamentReplayRunner:
                 _bps_val = str(r.get("bps", "0")).replace("+", "").replace("bps", "").strip()
                 _pnl_val = float(r.get("net_realized_pnl", 0.0))
                 _dd_val = float(r.get("max_drawdown_usd", 0.0))
-                md_content += f"| +{_bps_val} bps | ${_pnl_val:+.2f} | ${_dd_val:.2f} |\n"
+                md_content += f"| +{_bps_val} bps | ${_pnl_val:+.4f} | ${_dd_val:.4f} |\n"
 
         md_content += """
 *Note: Stress test applies additional adverse slippage (bps/10000.0) to winning fill prices. Net PnL degrades monotonically with higher bps.*

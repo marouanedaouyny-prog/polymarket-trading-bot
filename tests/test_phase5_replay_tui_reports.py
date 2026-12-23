@@ -972,3 +972,70 @@ def test_compute_slippage_sensitivity_monotonic_degradation():
     assert pnl_0 >= pnl_5 >= pnl_10
 
 
+
+
+def test_v21_iter_observations_parses_json_and_zero_capital_leak(tmp_path):
+    """Regression: iter_observations parses full_orderbook_depth & trades; PaperAccount leaks zero deployed capital."""
+    from src.data.replay_store import ReplayStore
+    from src.trading.tournament import IsolatedStrategyAccount
+
+    db = tmp_path / "v21_parse.db"
+    store = ReplayStore(str(db))
+    ob = {
+        "bids": [{"price": 0.48, "size": 250.0}],
+        "asks": [{"price": 0.52, "size": 100.0}],
+    }
+    tr = [{"price": 0.50, "size": 40.0, "side": "BUY", "timestamp": 1700000000}]
+    store.persist_observation(
+        observation_ts="2026-01-01T00:00:00+00:00",
+        market_id="m_v21",
+        domain="crypto_updown",
+        full_orderbook_depth=ob,
+        trades=tr,
+    )
+    rows = list(store.iter_observations())
+    assert len(rows) == 1
+    assert isinstance(rows[0]["full_orderbook_depth"], dict)
+    assert rows[0]["full_orderbook_depth"]["bids"][0]["price"] == 0.48
+    assert isinstance(rows[0]["trades"], list) and len(rows[0]["trades"]) == 1
+
+    acc = IsolatedStrategyAccount("market_making", ledger_dir=str(tmp_path / "ledgers"))
+    r1 = acc.simulate_trade("m_v21", "buy", 5.0, 0.52, ob, is_maker=True, order_type="limit")
+    r2 = acc.simulate_trade("m_v21", "buy", 5.0, 0.52, ob, is_maker=True, order_type="limit")
+    assert r1["fill_status"] in ("filled", "partial")
+    assert r2["fill_status"] in ("filled", "partial")
+    assert acc.state.deployed > 0.0
+    acc.close_position("m_v21", 1.0)
+    assert acc.state.deployed == 0.0
+    assert len(acc.state.positions) == 0
+
+
+def test_v21_settled_trades_report_nonzero_fill_rate_across_markets(tmp_path):
+    """Regression: TournamentReplayRunner trades across multiple settled markets without capital starvation and reports fill_rate > 0."""
+    from src.data.replay_store import ReplayStore
+    from src.trading.reporting import TournamentReplayRunner
+
+    db = tmp_path / "v21_multi.db"
+    store = ReplayStore(str(db))
+    for i in range(6):
+        mid = f"mkt_{i}"
+        ob = {
+            "bids": [{"price": 0.45, "size": 300.0}],
+            "asks": [{"price": 0.55, "size": 300.0}],
+        }
+        store.persist_observation(
+            observation_ts=f"2026-01-01T0{i}:00:00+00:00",
+            market_id=mid,
+            domain="event_yesno",
+            resolved_outcome=1 if i % 2 == 0 else 0,
+            resolved_ts=f"2026-01-01T0{i}:30:00+00:00",
+            full_orderbook_depth=ob,
+            volume=5000.0,
+            liquidity=1000.0,
+        )
+    runner = TournamentReplayRunner(replay_store=store, output_dir=str(tmp_path / "out"))
+    report = runner.run_replay()
+    mm = report["tournament_strategies"]["market_making"]
+    assert mm["trade_count"] >= 5
+    assert mm["unsettled_exposure_usd"] == 0.0
+    assert mm["fill_rate"] > 0.0

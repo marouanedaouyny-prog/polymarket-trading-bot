@@ -457,7 +457,8 @@ async def run_record_polymarket_replay(
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())) as session:
         if cycles <= 0:
             if sync_resolutions:
-                await sync_market_resolutions(session, store)
+                synced_count = await sync_market_resolutions(session, store)
+                print(f"Synced resolutions for {synced_count} markets")
         for cycle in range(1, cycles + 1):
             print(f"\n=== Cycle {cycle}/{cycles} ===")
 

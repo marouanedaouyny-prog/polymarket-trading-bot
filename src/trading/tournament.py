@@ -207,13 +207,27 @@ class IsolatedStrategyAccount:
 
             self.state.cash -= actual_cost
             self.state.deployed += executed_shares * res["entry_price"]
-            self.state.positions[market_id] = {
-                "side": side_l,
-                "shares": executed_shares,
-                "entry_price": res["entry_price"],
-                "category": category,
-                "entry_fee": res["entry_fee"],
-            }
+            if market_id in self.state.positions:
+                prev = self.state.positions[market_id]
+                total_shares = prev["shares"] + executed_shares
+                avg_px = (
+                    (prev["shares"] * prev["entry_price"] + executed_shares * res["entry_price"])
+                    / max(total_shares, 1e-9)
+                )
+                self.state.positions[market_id] = {
+                    **prev,
+                    "shares": total_shares,
+                    "entry_price": avg_px,
+                    "entry_fee": prev.get("entry_fee", 0.0) + res["entry_fee"],
+                }
+            else:
+                self.state.positions[market_id] = {
+                    "side": side_l,
+                    "shares": executed_shares,
+                    "entry_price": res["entry_price"],
+                    "category": category,
+                    "entry_fee": res["entry_fee"],
+                }
 
         self._log_ledger(res)
         return res
@@ -235,7 +249,7 @@ class IsolatedStrategyAccount:
         pnl = proceeds - entry_cost
 
         self.state.cash += proceeds
-        self.state.deployed = max(0.0, self.state.deployed - (shares * entry_price))
+        self.state.deployed = 0.0 if not self.state.positions else max(0.0, self.state.deployed - (shares * entry_price))
         self.state.realized_pnl += pnl
         return pnl
 

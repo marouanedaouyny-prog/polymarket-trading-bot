@@ -103,7 +103,7 @@ class StrategyRegistry:
         """
         signals: List[Signal] = []
         market_domain = snapshot.metadata.get("domain", "event_yesno")
-        if "crypto" in snapshot.market_id.lower() or "updown" in snapshot.market_id.lower() or "btc" in snapshot.question.lower() or "eth" in snapshot.question.lower():
+        if "crypto" in snapshot.market_id.lower() or "updown" in snapshot.market_id.lower() or "btc" in (snapshot.question or "").lower() or "eth" in (snapshot.question or "").lower():
             market_domain = "crypto_updown"
 
         for strat_id, strategy in self.strategies.items():
