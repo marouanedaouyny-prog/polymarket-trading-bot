@@ -157,6 +157,7 @@ class IsolatedStrategyAccount:
         category: str = "crypto",
         is_maker: bool = False,
         order_type: str = "limit",
+        observed_trade_volume: float = 0.0,
     ) -> Dict[str, Any]:
         """Simulate order execution within strict account invariant boundaries ($30 reserve untouchable, max $10 deployed)."""
         side_l = str(side).lower()
@@ -196,6 +197,7 @@ class IsolatedStrategyAccount:
             category=category,
             is_maker=is_maker,
             order_type=order_type,
+            observed_trade_volume=observed_trade_volume,
             strategy_id=self.strategy_id,
         )
 

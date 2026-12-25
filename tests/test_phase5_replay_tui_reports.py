@@ -1026,7 +1026,7 @@ def test_v21_settled_trades_report_nonzero_fill_rate_across_markets(tmp_path):
         store.persist_observation(
             observation_ts=f"2026-01-01T0{i}:00:00+00:00",
             market_id=mid,
-            domain="event_yesno",
+            domain="crypto_updown",
             resolved_outcome=1 if i % 2 == 0 else 0,
             resolved_ts=f"2026-01-01T0{i}:30:00+00:00",
             full_orderbook_depth=ob,
@@ -1060,7 +1060,7 @@ def test_v22_order_flow_momentum_not_hijacked_by_momentum(tmp_path):
         resolved_outcome=1,
         resolved_ts="2026-01-01T00:15:00+00:00",
         full_orderbook_depth=ob,
-        metadata={"fair_probability": 0.72},
+        metadata={"fair_probability": 0.72, "signed_trade_flow": 0.2, "bid_uptick_momentum": 1},
     )
     runner = TournamentReplayRunner(replay_store=store, output_dir=str(tmp_path / "out"))
     report = runner.run_replay()
@@ -1099,6 +1099,7 @@ def test_v22_spot_black_scholes_order_flow_alpha():
         prices=[0.49, 0.49],
         volumes=[100.0, 120.0],
         current_price=0.49,
+        days_left=0.01,
         question="BTC Up or Down",
         metadata={"orderbook": ob, "fair_probability": 0.70, "signed_trade_flow": 0.1},
     )
@@ -1110,6 +1111,7 @@ def test_v22_spot_black_scholes_order_flow_alpha():
         prices=[0.92],
         volumes=[100.0],
         current_price=0.92,
+        days_left=0.01,
         question="BTC Up or Down",
         metadata={"orderbook": {"bids": [{"price": 0.91, "size": 500.0}], "asks": [{"price": 0.93, "size": 50.0}]}, "fair_probability": 0.98},
     )

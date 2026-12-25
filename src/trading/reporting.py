@@ -358,7 +358,7 @@ class TournamentReplayRunner:
                 "resolution_rules_verified": obs.get("resolution_rules_verified", False),
                 "signed_trade_flow": signed_trade_flow_norm,
             }
-            fair_prob = obs_meta.get("mc_p_win")
+            fair_prob = obs_meta.get("fair_probability") or obs_meta.get("fair_prob") or obs_meta.get("mc_p_win")
             if fair_prob is not None:
                 snapshot_metadata["fair_probability"] = float(fair_prob)
             elif self.fair_probs and market_id in self.fair_probs:
@@ -411,6 +411,7 @@ class TournamentReplayRunner:
                     category=category,
                     is_maker=is_maker_sig,
                     order_type="limit",
+                    observed_trade_volume=vol_val,
                 )
 
                 if fill_res["fill_status"] in ("filled", "partial"):
