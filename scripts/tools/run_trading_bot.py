@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""
+Standalone CLI script to run the V3.0 Core Autonomous Quant Trading Bot (`QuantTradingBot`).
+Supports arguments: --db, --bankroll, --cycles, --interval, --limit, --max-stake, --max-open, --min-edge, --reset.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Ensure repo root is on sys.path
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.trading.quant_bot import QuantTradingBot
+from src.utils.logger import logger
+
+
+async def main_async() -> None:
+    parser = argparse.ArgumentParser(description="V3.0 Core Autonomous Quant Trading Bot CLI")
+    parser.add_argument("--db", type=str, default="data/shadow/quant_bot.db", help="SQLite database path")
+    parser.add_argument("--bankroll", type=float, default=40.0, help="Starting bankroll USD")
+    parser.add_argument("--cycles", type=int, default=3, help="Number of cycles to run")
+    parser.add_argument("--interval", type=int, default=10, help="Seconds between cycles")
+    parser.add_argument("--limit", type=int, default=10, help="Market limit")
+    parser.add_argument("--max-stake", type=float, default=5.0, help="Max stake per trade USD")
+    parser.add_argument("--max-open", type=int, default=4, help="Max open positions")
+    parser.add_argument("--min-edge", type=float, default=0.035, help="Minimum net edge required")
+    parser.add_argument("--reset", action="store_true", help="Reset SQLite database before starting")
+
+    args = parser.parse_args()
+
+    db_path = Path(args.db)
+    if args.reset and db_path.exists():
+        db_path.unlink()
+        print(f"[*] Reset database at {db_path}")
+
+    bot = QuantTradingBot(
+        db_path=str(db_path),
+        bankroll_usd=args.bankroll,
+        max_open_positions=args.max_open,
+        max_stake_usd=args.max_stake,
+        min_edge=args.min_edge,
+    )
+
+    print(f"=== V3.0 QUANT TRADING BOT INITIALIZED ===")
+    print(f"DB: {args.db} | Bankroll: ${args.bankroll:.2f} | Max Stake: ${args.max_stake:.2f} | Min Edge: {args.min_edge}")
+
+    for cycle in range(1, args.cycles + 1):
+        print(f"\n--- Running Cycle {cycle}/{args.cycles} at {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')} ---")
+        state = await bot.run_cycle(limit=args.limit)
+
+        risk_status = state.get("risk_status", {})
+        print(f"Risk Gate Status: {'PASS' if risk_status.get('ok') else 'HALTED'} ({risk_status.get('reason')})")
+
+        acc = state.get("account", {})
+        print(f"Account Summary:")
+        print(f"  Bankroll (Starting): ${acc.get('starting_bankroll_usd', args.bankroll):.2f}")
+        print(f"  Cash USD:            ${acc.get('cash_usd', args.bankroll):.2f}")
+        print(f"  Equity USD:          ${acc.get('equity_usd', args.bankroll):.2f}")
+        print(f"  Realized PnL:        ${acc.get('realized_pnl_usd', 0.0):.2f}")
+        print(f"  Unrealized PnL:      ${acc.get('unrealized_pnl_usd', 0.0):.2f}")
+        print(f"  Open Positions:      {len(state.get('open_positions', []))}")
+        print(f"  Closed Trades:       {acc.get('total_closed_trades', 0)}")
+        print(f"  Win Rate:            {acc.get('win_rate', 0.0)*100.0:.1f}%")
+
+        signals = state.get("signals", [])
+        print(f"Quant Signals Evaluated ({len(signals)}):")
+        if signals:
+            for s in signals[:10]:
+                q_trunc = (s.get("question") or "")[:40]
+                print(f"  [{s.get('strategy')}] {s.get('action')} | ID: {s.get('market_id')[:8]}... | Fair%: {s.get('fair_prob', 0):.3f} | Ask: {s.get('price', 0):.3f} | Edge: {s.get('edge', 0):.3f} | {q_trunc}")
+        else:
+            print("  (No signals met criteria or risk gates halted entries)")
+
+        trades = state.get("cycle_trades", [])
+        if trades:
+            print(f"Cycle Trades Executed ({len(trades)}):")
+            for t in trades:
+                actual_cost = t.get("stake") + t.get("fee_usd", 0.0) if "fee_usd" in t else t.get("stake")
+                print(f"  ID: {t.get('trade_id')} | Action: {t.get('action')} | Stake: ${t.get('stake'):.2f} @ {t.get('price', 0):.3f} | Actual Cost: ${(t.get('stake', 0) + t.get('fee_usd', 0.0)):.2f}")
+
+        open_positions = state.get("open_positions", [])
+        print(f"Open Positions: {len(open_positions)}")
+        for p in open_positions:
+            print(f"  {p.get('market_id', p.get('market_id'))} | {p.get('question', '')[:40]} | side={p.get('side')} entry=${p.get('entry_price', 0):.3f} status={p.get('status', 'OPEN')}")
+
+        recent_trades = state.get("recent_trades", [])
+        print(f"Recent Trades ({len(recent_trades)}):")
+        for t in recent_trades:
+            print(f"  {t.get('trade_id')} | {t.get('action')} | PnL: {t.get('net_pnl_usd', 0.0):+.2f} | Reason: {str(t.get('reason', ''))[:60]}")
+
+        if cycle < args.cycles:
+            await asyncio.sleep(args.interval)
+
+    print("\n=== QUANT TRADING BOT RUN COMPLETE ===")
+
+
+def main() -> None:
+    asyncio.run(main_async())
+
+
+if __name__ == "__main__":
+    main()
