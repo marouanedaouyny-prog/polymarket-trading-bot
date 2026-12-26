@@ -133,6 +133,14 @@ def _fee_category(domain: str) -> str:
     return "crypto" if domain == "crypto_updown" else "politics"
 
 
+async def fetch_live_market_candidates(limit: int = 10, db_path: str = "data/shadow/live_paper_sim.db") -> List[Dict[str, Any]]:
+    """Helper to fetch active market candidates for AI analysis."""
+    sim = LivePaperSimEngine(db_path=db_path)
+    connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
+    async with aiohttp.ClientSession(connector=connector) as session:
+        return await sim._fetch_active_markets(session, limit=limit)
+
+
 class LivePaperSimEngine:
     """Real-time persistent SQLite paper trading simulator for Polymarket."""
 
@@ -171,6 +179,8 @@ class LivePaperSimEngine:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
     def _init_db(self, starting_bankroll_usd: float, protected_reserve_usd: float) -> None:
@@ -249,6 +259,24 @@ class LivePaperSimEngine:
                 ai_action TEXT,
                 ai_summary TEXT,
                 updated_ts TEXT NOT NULL
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sim_ai_analyses (
+                market_id TEXT PRIMARY KEY,
+                question TEXT,
+                backend TEXT,
+                model TEXT,
+                market_mid REAL,
+                fair_probability REAL,
+                edge REAL,
+                confidence REAL,
+                action TEXT,
+                summary TEXT,
+                swarm_json TEXT,
+                analyzed_ts REAL
             )
             """
         )
@@ -715,6 +743,13 @@ class LivePaperSimEngine:
             "SELECT * FROM sim_market_snapshots ORDER BY volume DESC"
         ).fetchall()
         tracked_markets = [dict(r) for r in snap_rows]
+
+        ai_analyses = []
+        try:
+            ai_rows = conn.execute("SELECT * FROM sim_ai_analyses ORDER BY analyzed_ts DESC").fetchall()
+            ai_analyses = [dict(r) for r in ai_rows]
+        except Exception:
+            pass
         conn.close()
 
         account_summary = dict(self.account)
@@ -734,6 +769,7 @@ class LivePaperSimEngine:
             "open_positions": open_positions,
             "recent_trades": recent_trades,
             "tracked_markets": tracked_markets,
+            "ai_analyses": ai_analyses,
             "cycle_errors": list(self.cycle_errors),
         }
 
@@ -884,6 +920,7 @@ class LivePaperSimEngine:
         self,
         limit: int = 10,
         ai_decisions: Optional[Dict[str, Dict[str, Any]]] = None,
+        brain: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Run one live simulation cycle: resolve -> poll markets/L2 -> mark/TP/SL -> AI/strategy entries."""
         self.cycle_errors = []
@@ -895,6 +932,38 @@ class LivePaperSimEngine:
             # 2. Fetch real live markets (fail-closed: empty if offline)
             markets = await self._fetch_active_markets(session, limit=limit)
             ai_map = ai_decisions if isinstance(ai_decisions, dict) else {}
+            if brain is not None and not ai_map and markets:
+                try:
+                    ai_map = await brain.analyze_markets(markets, max_markets=len(markets))
+                except Exception as e:
+                    logger.warning(f"Brain analyze_markets error in run_cycle: {e}")
+
+            if ai_map:
+                try:
+                    conn = self._connect()
+                    for m_id, dec in ai_map.items():
+                        conn.execute("""
+                            INSERT OR REPLACE INTO sim_ai_analyses
+                            (market_id, question, backend, model, market_mid, fair_probability, edge, confidence, action, summary, swarm_json, analyzed_ts)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            m_id,
+                            dec.get("question", ""),
+                            dec.get("backend", "ai"),
+                            dec.get("model", "swarm"),
+                            dec.get("market_mid", 0.5),
+                            dec.get("fair_probability"),
+                            dec.get("edge"),
+                            dec.get("confidence"),
+                            dec.get("action"),
+                            dec.get("summary"),
+                            json.dumps(dec.get("agents", [])),
+                            dec.get("analyzed_ts", datetime.now(timezone.utc).isoformat())
+                        ))
+                    conn.commit()
+                    conn.close()
+                except Exception as e:
+                    logger.warning(f"Failed to persist ai_map to sim_ai_analyses: {e}")
 
             for m in markets:
                 market_id = m["id"]

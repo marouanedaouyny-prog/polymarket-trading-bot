@@ -18,9 +18,9 @@ sys.modules.setdefault("bot_tui", bot_tui)
 _SPEC.loader.exec_module(bot_tui)
 
 
-def _render(state, cycle=1, interval=8, last_utc="2026-12-26T06:00:00+00:00"):
+def _render(state, cycle=1, interval=8, last_utc="2026-12-26T06:00:00+00:00", profile="high_winrate"):
     console = Console(record=True, width=220, force_terminal=True)
-    console.print(bot_tui.build_dashboard_renderable(state, cycle, interval, last_utc))
+    console.print(bot_tui.build_dashboard_renderable(state, cycle, interval, last_utc, profile=profile))
     return console.export_text()
 
 
@@ -89,7 +89,7 @@ def _populated_state():
 
 def test_render_populated_state_pass():
     text = _render(_populated_state())
-    assert "PAPER MODE - ZERO REAL ORDERS" in text
+    assert "HIGH_WINRATE" in text
     assert "PASS" in text
     assert "Equity" in text and "40.25" in text
     assert "Will BTC be up" in text  # open position question
@@ -118,7 +118,7 @@ def test_render_empty_state():
         "signals": [],
     }
     text = _render(state, cycle=0)
-    assert "PAPER MODE - ZERO REAL ORDERS" in text
+    assert "HIGH_WINRATE" in text
     assert "PASS" in text
     assert "(no open positions)" in text
     assert "(no live signals)" in text

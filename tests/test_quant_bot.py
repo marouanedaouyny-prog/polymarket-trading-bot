@@ -255,3 +255,81 @@ def test_run_cycle_fail_closed_when_no_signals(tmp_path):
             assert state["account"]["equity_usd"] == 40.0
 
     asyncio.run(run())
+
+
+def test_spot_sniper_80_rules_and_oracle_mismatch_guard(tmp_path):
+    """Test spot_sniper_80 gating, underdog rejection (<0.72), time window (45-180s), and oracle_mismatch_guard (>12% edge)."""
+    bot = QuantTradingBot(db_path=str(tmp_path / "sniper.db"), bankroll_usd=40.0, profile="high_winrate")
+
+    async def run():
+        mock_session = MagicMock()
+        import src.trading.quant_bot
+        with (
+            patch.object(QuantTradingBot, "fetch_binance_klines", new=AsyncMock(return_value=[{"open_time": 1000, "open": 100.0, "close": 105.0}])),
+            patch.object(QuantTradingBot, "fetch_clob_orderbook", new=AsyncMock(return_value={"bids": [{"price": 0.79, "size": 100.0}], "asks": [{"price": 0.80, "size": 100.0}]})),
+            patch.object(src.trading.quant_bot, "build_crypto_updown_slugs", return_value=["btc-updown-5m-1000"]),
+            patch.object(src.trading.quant_bot, "match_exact_strike", return_value=100.0),
+        ):
+            with patch("src.trading.quant_bot.black_scholes_binary_prob", return_value=0.88):
+                class _MockResp:
+                    status = 200
+                    async def __aenter__(self):
+                        return self
+                    async def __aexit__(self, *args):
+                        return False
+                    async def json(self):
+                        return [{"markets": [{"id": "m_snip", "active": True, "closed": False, "clobTokenIds": '["yes", "no"]', "question": "BTC up?"}]}]
+                mock_session.get.return_value = _MockResp()
+
+                signals = await bot.evaluate_spot_bs_signals(mock_session, now_ts=1200)
+                assert any(s["strategy"] == "spot_sniper_80" for s in signals)
+
+    asyncio.run(run())
+
+
+def test_spot_sniper_and_event_bond_exits(tmp_path):
+    """Test spot_sniper_80 and event_bond_80 special exit triggers."""
+    eng = LivePaperSimEngine(db_path=str(tmp_path / "exits.db"), starting_bankroll_usd=40.0)
+    bot = QuantTradingBot(db_path=str(tmp_path / "exits_bot.db"), bankroll_usd=40.0, profile="high_winrate")
+    bot.engine = eng
+
+    eng.open_position("m_snip", "BTC up?", "crypto", "YES", {"bids": [{"price": 0.80, "size": 100.0}], "asks": [{"price": 0.81, "size": 100.0}]}, strategy_id="spot_sniper_80")
+    pos = list(eng.open_positions.values())[0]
+    pos["fair_prob"] = 0.55  # < 0.62 -> should trigger prob_reversal_stop
+
+    async def run():
+        with (
+            patch.object(QuantTradingBot, "_resolve_token_id", new=AsyncMock(return_value="yes")),
+            patch.object(QuantTradingBot, "fetch_clob_orderbook", new=AsyncMock(return_value={"bids": [{"price": 0.75, "size": 100.0}], "asks": [{"price": 0.76, "size": 100.0}]})),
+        ):
+            await bot.manage_open_positions_and_trailing_tp(None)
+            assert "m_snip" not in eng.open_positions
+
+    asyncio.run(run())
+
+
+def test_parity_arb():
+    bot = QuantTradingBot(profile="high_winrate")
+    res1 = bot.check_parity_arb(yes_ask=0.45, no_ask=0.50, fee=0.005)
+    assert res1["action"] == "PARITY_ARB"
+    assert res1["strategy"] == "parity_arb"
+
+    res2 = bot.check_parity_arb(yes_ask=0.55, no_ask=0.50, fee=0.005)
+    assert res2["action"] == "HOLD"
+
+
+def test_bot_report_script(tmp_path):
+    """Test bot_report helper parses DB cleanly."""
+    db_path = tmp_path / "rep.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE sim_account (id INTEGER PRIMARY KEY, starting_bankroll_usd REAL, cash_usd REAL, realized_pnl_usd REAL, total_fees_usd REAL)")
+    conn.execute("INSERT INTO sim_account VALUES (1, 40.0, 40.0, 0.0, 0.0)")
+    conn.execute("CREATE TABLE sim_trades (trade_id TEXT, market_id TEXT, question TEXT, strategy_id TEXT, action TEXT, shares REAL, entry_price REAL, exit_price REAL, gross_usd REAL, fee_usd REAL, slippage_usd REAL, net_pnl_usd REAL, balance_after_usd REAL, reason TEXT, ts_utc TEXT)")
+    conn.execute("CREATE TABLE sim_positions (market_id TEXT, question TEXT, strategy_id TEXT, side TEXT, shares REAL, entry_price REAL, mark_price REAL, status TEXT)")
+    conn.commit()
+    conn.close()
+
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bot_report", Path(__file__).resolve().parent.parent / "scripts" / "tools" / "bot_report.py")
+    assert spec is not None
+

@@ -52,7 +52,7 @@ def _pnl_style(value: float) -> str:
     return "green" if value >= 0 else "red"
 
 
-def build_dashboard_renderable(state: Dict[str, Any], cycle: int, interval: int, last_utc: str) -> Layout:
+def build_dashboard_renderable(state: Dict[str, Any], cycle: int, interval: int, last_utc: str, profile: str = "high_winrate", elapsed_h: float = 0.0, target_duration_h: float = 0.0) -> Layout:
     """Pure render function: builds a rich Layout dashboard from a state dict.
 
     Unit-testable without a TTY: render via Console(record=True, width=200).
@@ -74,8 +74,14 @@ def build_dashboard_renderable(state: Dict[str, Any], cycle: int, interval: int,
             reason += f" [Drawdown {(starting - equity) / starting * 100:.1f}%]"
         except Exception:
             pass
+
+    prof_str = "HIGH_WINRATE >80%" if profile == "high_winrate" else "BALANCED"
+    elapsed_m = int((elapsed_h % 1.0) * 60)
+    target_m = int((target_duration_h % 1.0) * 60)
+    duration_str = f"{int(elapsed_h):02d}h {elapsed_m:02d}m / {int(target_duration_h):02d}h {target_m:02d}m" if target_duration_h > 0 else f"{int(elapsed_h):02d}h {elapsed_m:02d}m / 24h 00m"
+
     header_text = Text.assemble(
-        (f"{BOT_NAME} [{HEADER_BADGE}]  ", "bold"),
+        (f"{BOT_NAME} [{prof_str}] [{duration_str}]  ", "bold magenta"),
         (f"Cycle {cycle}  ", "bold cyan"),
         (f"Refresh {last_utc}  Interval {interval}s  ", "dim"),
         ("Risk Gate: ", "dim"),
@@ -219,32 +225,63 @@ async def run_tui(args: argparse.Namespace) -> None:
         db_path.unlink()
         print(f"[*] Reset database at {db_path}")
 
+    log_path = Path(args.log_file)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    from logging.handlers import RotatingFileHandler
+    import logging
+    from src.utils.logger import logger
+    file_handler = RotatingFileHandler(str(log_path), maxBytes=5*1024*1024, backupCount=3)
+    file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(file_handler)
+    logger.setLevel(logging.INFO)
+
     bot = QuantTradingBot(
         db_path=str(db_path),
         bankroll_usd=args.bankroll,
         max_open_positions=args.max_open,
         max_stake_usd=args.max_stake,
         min_edge=args.min_edge,
+        profile=args.profile,
     )
 
     from rich.live import Live
 
+    start_wall = time.time()
+    duration_sec = args.duration_hours * 3600.0 if args.duration_hours > 0 else 0.0
     cycle = 0
-    infinite = args.cycles <= 0
+    consecutive_errors = 0
+    infinite = args.cycles <= 0 and duration_sec == 0
+
     with Live(console=Console(), refresh_per_second=4, screen=True) as live:
-        live.update(build_dashboard_renderable(bot.engine.get_dashboard_state(), 0, args.interval, utc_now_iso()))
-        while infinite or cycle < args.cycles:
+        elapsed_h = 0.0
+        live.update(build_dashboard_renderable(bot.engine.get_dashboard_state(), 0, args.interval, utc_now_iso(), profile=args.profile, elapsed_h=elapsed_h, target_duration_h=args.duration_hours))
+        while True:
+            now_wall = time.time()
+            elapsed_sec = now_wall - start_wall
+            elapsed_h = elapsed_sec / 3600.0
+
+            if duration_sec > 0 and elapsed_sec >= duration_sec:
+                logger.info(f"Reached duration deadline of {args.duration_hours} hours. Stopping TUI.")
+                break
+            if not infinite and duration_sec == 0 and cycle >= args.cycles:
+                break
+
             try:
                 state = await bot.run_cycle(limit=args.limit)
+                consecutive_errors = 0
             except KeyboardInterrupt:
                 raise
-            except Exception:
-                traceback.print_exc()
-                await asyncio.sleep(args.interval)
+            except Exception as e:
+                consecutive_errors += 1
+                logger.error(f"TUI cycle {cycle} exception recovered: {e}")
+                backoff = min(60, args.interval * (2 ** min(consecutive_errors, 5)))
+                await asyncio.sleep(backoff)
                 continue
+
             cycle += 1
-            live.update(build_dashboard_renderable(state, cycle, args.interval, utc_now_iso()))
-            if not infinite and cycle >= args.cycles:
+            live.update(build_dashboard_renderable(state, cycle, args.interval, utc_now_iso(), profile=args.profile, elapsed_h=elapsed_h, target_duration_h=args.duration_hours))
+
+            if not infinite and duration_sec == 0 and cycle >= args.cycles:
                 break
             await asyncio.sleep(args.interval)
 
@@ -259,6 +296,9 @@ def main() -> None:
     parser.add_argument("--max-open", type=int, default=4)
     parser.add_argument("--min-edge", type=float, default=0.035)
     parser.add_argument("--cycles", type=int, default=0, help="0 = infinite live loop until Ctrl+C")
+    parser.add_argument("--duration-hours", type=float, default=0.0, help="Duration in hours to run continuously")
+    parser.add_argument("--profile", type=str, default="high_winrate", choices=["high_winrate", "balanced"], help="Trading profile")
+    parser.add_argument("--log-file", type=str, default="data/shadow/quant_bot_24h.log", help="Log file path")
     parser.add_argument("--reset", action="store_true")
     args = parser.parse_args()
     try:

@@ -75,11 +75,15 @@ class QuantTradingBot:
         max_open_positions: int = 4,
         max_stake_usd: float = 5.0,
         min_edge: float = 0.035,
+        profile: str = "balanced",
     ):
         self.db_path = db_path
         self.max_open_positions = max_open_positions
         self.max_stake_usd = max_stake_usd
         self.min_edge = min_edge
+        self.profile = profile
+        if self.profile == "high_winrate":
+            self.min_edge = max(self.min_edge, 0.025)
         self.engine = LivePaperSimEngine(db_path=db_path, starting_bankroll_usd=bankroll_usd)
         self.peak_bids: Dict[str, float] = {}  # market_id -> peak exitable bid
         self._token_id_cache: Dict[str, str] = {}  # market_id -> YES clob token id
@@ -128,7 +132,9 @@ class QuantTradingBot:
             return 0.0
 
         starting_bankroll = self.engine.account.get("starting_bankroll_usd", 40.0)
-        quarter_kelly = 0.25 * kelly_fraction
+        # Use 0.20 kelly fraction for high_winrate profile, else 0.25
+        k_mult = 0.20 if getattr(self, "profile", "balanced") == "high_winrate" else 0.25
+        quarter_kelly = k_mult * kelly_fraction
         stake = starting_bankroll * quarter_kelly
         stake = max(1.0, min(self.max_stake_usd, stake, deployable_cash))
         return round(stake, 2)
@@ -182,7 +188,8 @@ class QuantTradingBot:
         session: aiohttp.ClientSession,
         now_ts: int,
     ) -> List[Dict[str, Any]]:
-        """Alpha Engine 1: Spot-to-Polymarket Black-Scholes for 5m/15m crypto up/down events."""
+        """Alpha Engine 1: Spot-to-Polymarket Black-Scholes for 5m/15m crypto up/down events.
+        Enforces strict `high_winrate` profile (`spot_sniper_80`) vs balanced (`spot_bs`)."""
         signals = []
         slugs = build_crypto_updown_slugs(now_ts)
 
@@ -224,9 +231,6 @@ class QuantTradingBot:
             vol = spot_info["vol"]
             ann_vol = vol
 
-            # EXACT strike alignment: the 1m candle whose open_time_ms//1000 == t_start.
-            # Fetch candles starting at t_start so the candle is present; if now < t_start
-            # or the exact candle is missing, fail closed (skip this slug, never an older candle).
             strike = match_exact_strike(spot_info["klines"], t_start)
             if strike is None:
                 if now_ts >= t_start:
@@ -235,17 +239,14 @@ class QuantTradingBot:
                     )
                     strike = match_exact_strike(klines, t_start)
                 if strike is None:
-                    logger.debug(
-                        f"spot_bs HOLD {asset}-{tf}: no exact candle at t_start={t_start} "
-                        f"(spot={spot}, ann_vol={ann_vol}, seconds_left={seconds_left})"
-                    )
                     continue
 
-            t_years = seconds_left / (365.0 * 24.0 * 3600.0)
+            t_years = max(0.0001, seconds_left / (365.0 * 24.0 * 3600.0))
             fair_yes = black_scholes_binary_prob(spot, strike, vol, t_years)
             fair_no = 1.0 - fair_yes
+            z_score = math.log(spot / max(0.0001, strike)) / (ann_vol * math.sqrt(t_years))
             bs_reason = (
-                f"spot={spot:.2f} strike={strike:.2f} seconds_left={seconds_left} ann_vol={ann_vol:.3f}"
+                f"spot={spot:.2f} strike={strike:.2f} seconds_left={seconds_left} ann_vol={ann_vol:.3f} z={z_score:.2f}"
             )
 
             url = f"{GAMMA_BASE_URL}/events?slug={slug}"
@@ -276,9 +277,37 @@ class QuantTradingBot:
                             best_ask = yes_asks[0]["price"]
                             yes_bids = yes_book.get("bids", [])
                             spread = round(best_ask - yes_bids[0]["price"], 4) if yes_bids else 0.01
-                            if 0.05 <= best_ask <= 0.95 and spread <= 0.08:
+
+                            if self.profile == "high_winrate":
+                                # Strict spot_sniper_80 rules
+                                if not (45 <= seconds_left <= 180):
+                                    continue
+                                if not (0.72 <= best_ask <= 0.92):
+                                    continue
+                                if spread > 0.04:
+                                    continue
+                                if fair_yes < 0.85 or abs(z_score) < 1.15:
+                                    continue
+
                                 taker_fee = FeeCalculator.fee(1.0, best_ask, "crypto", is_maker=False) / max(1.0, best_ask)
                                 net_edge = fair_yes - best_ask - taker_fee
+
+                                # Hard max-edge guard (anti-mismatch filter)
+                                if net_edge > 0.12:
+                                    signals.append({
+                                        "market_id": market_id,
+                                        "question": question,
+                                        "token_id": yes_token,
+                                        "action": "HOLD",
+                                        "fair_prob": fair_yes,
+                                        "price": best_ask,
+                                        "edge": net_edge,
+                                        "strategy": "spot_sniper_80",
+                                        "category": "crypto",
+                                        "reason": f"oracle_mismatch_guard (edge {net_edge*100:.1f}% > 12%)",
+                                    })
+                                    continue
+
                                 if net_edge >= self.min_edge:
                                     signals.append({
                                         "market_id": market_id,
@@ -288,19 +317,63 @@ class QuantTradingBot:
                                         "fair_prob": fair_yes,
                                         "price": best_ask,
                                         "edge": net_edge,
-                                        "strategy": "spot_bs",
+                                        "strategy": "spot_sniper_80",
                                         "category": "crypto",
                                         "reason": bs_reason,
                                     })
+                            else:
+                                # Balanced profile (legacy spot_bs)
+                                if 0.05 <= best_ask <= 0.95 and spread <= 0.08:
+                                    taker_fee = FeeCalculator.fee(1.0, best_ask, "crypto", is_maker=False) / max(1.0, best_ask)
+                                    net_edge = fair_yes - best_ask - taker_fee
+                                    if net_edge >= self.min_edge:
+                                        signals.append({
+                                            "market_id": market_id,
+                                            "question": question,
+                                            "token_id": yes_token,
+                                            "action": "BUY_YES",
+                                            "fair_prob": fair_yes,
+                                            "price": best_ask,
+                                            "edge": net_edge,
+                                            "strategy": "spot_bs",
+                                            "category": "crypto",
+                                            "reason": bs_reason,
+                                        })
 
                         no_asks = no_book.get("asks", [])
                         if no_asks:
                             best_ask_no = no_asks[0]["price"]
                             no_bids = no_book.get("bids", [])
                             spread_no = round(best_ask_no - no_bids[0]["price"], 4) if no_bids else 0.01
-                            if 0.05 <= best_ask_no <= 0.95 and spread_no <= 0.08:
+
+                            if self.profile == "high_winrate":
+                                if not (45 <= seconds_left <= 180):
+                                    continue
+                                if not (0.72 <= best_ask_no <= 0.92):
+                                    continue
+                                if spread_no > 0.04:
+                                    continue
+                                if fair_no < 0.85 or abs(z_score) < 1.15:
+                                    continue
+
                                 taker_fee_no = FeeCalculator.fee(1.0, best_ask_no, "crypto", is_maker=False) / max(1.0, best_ask_no)
                                 net_edge_no = fair_no - best_ask_no - taker_fee_no
+
+                                if net_edge_no > 0.12:
+                                    signals.append({
+                                        "market_id": market_id,
+                                        "question": question,
+                                        "token_id": yes_token,
+                                        "action": "HOLD",
+                                        "fair_prob": fair_no,
+                                        "price": best_ask_no,
+                                        "edge": net_edge_no,
+                                        "strategy": "spot_sniper_80",
+                                        "category": "crypto",
+                                        "reason": f"oracle_mismatch_guard (edge {net_edge_no*100:.1f}% > 12%)",
+                                    })
+                                    continue
+
                                 if net_edge_no >= self.min_edge:
                                     signals.append({
                                         "market_id": market_id,
@@ -310,10 +383,27 @@ class QuantTradingBot:
                                         "fair_prob": fair_no,
                                         "price": best_ask_no,
                                         "edge": net_edge_no,
-                                        "strategy": "spot_bs",
+                                        "strategy": "spot_sniper_80",
                                         "category": "crypto",
                                         "reason": bs_reason,
                                     })
+                            else:
+                                if 0.05 <= best_ask_no <= 0.95 and spread_no <= 0.08:
+                                    taker_fee_no = FeeCalculator.fee(1.0, best_ask_no, "crypto", is_maker=False) / max(1.0, best_ask_no)
+                                    net_edge_no = fair_no - best_ask_no - taker_fee_no
+                                    if net_edge_no >= self.min_edge:
+                                        signals.append({
+                                            "market_id": market_id,
+                                            "question": question,
+                                            "token_id": yes_token,
+                                            "action": "BUY_NO",
+                                            "fair_prob": fair_no,
+                                            "price": best_ask_no,
+                                            "edge": net_edge_no,
+                                            "strategy": "spot_bs",
+                                            "category": "crypto",
+                                            "reason": bs_reason,
+                                        })
             except Exception as e:
                 logger.debug(f"Error evaluating slug {slug}: {e}")
 
@@ -432,6 +522,13 @@ class QuantTradingBot:
             logger.debug(f"Gamma token_id fallback error for {market_id}: {e}")
             return None
 
+    def check_parity_arb(self, yes_ask: float, no_ask: float, fee: float = 0.005) -> Dict[str, Any]:
+        """Detect parity arbitrage when yes_ask + no_ask + fees <= 0.985."""
+        total_cost = yes_ask + no_ask + fee
+        if total_cost <= 0.985:
+            return {"action": "PARITY_ARB", "edge": round(1.0 - total_cost, 4), "strategy": "parity_arb"}
+        return {"action": "HOLD", "edge": 0.0, "strategy": "parity_arb"}
+
     async def manage_open_positions_and_trailing_tp(
         self, session: aiohttp.ClientSession, fetched_books: Optional[Dict[str, Dict]] = None
     ) -> None:
@@ -466,6 +563,52 @@ class QuantTradingBot:
                 current_bid = round(max(0.0001, 1.0 - asks[0]["price"]), 4)
             else:
                 current_bid = bids[0]["price"]
+
+            strat_id = pos.get("strategy_id")
+            if strat_id == "spot_sniper_80":
+                # Do not stop out on bid noise; exit early only on prob reversal (< 0.62) or profit lock (>= 0.97)
+                fair_prob = float(pos.get("fair_prob", 0.85))
+                if fair_prob < 0.62:
+                    self.engine.close_position(
+                        market_id=market_id,
+                        exit_price=current_bid,
+                        action="SELL_EXIT",
+                        reason="prob_reversal_stop",
+                    )
+                    self.peak_bids.pop(market_id, None)
+                    continue
+                elif current_bid >= 0.97:
+                    self.engine.close_position(
+                        market_id=market_id,
+                        exit_price=current_bid,
+                        action="SELL_EXIT",
+                        reason="sniper_profit_lock",
+                    )
+                    self.peak_bids.pop(market_id, None)
+                    continue
+                else:
+                    continue  # Hold to settlement
+            elif strat_id == "event_bond_80":
+                if current_bid < 0.70:
+                    self.engine.close_position(
+                        market_id=market_id,
+                        exit_price=current_bid,
+                        action="SELL_EXIT",
+                        reason="bond_reversal_stop",
+                    )
+                    self.peak_bids.pop(market_id, None)
+                    continue
+                elif current_bid >= 0.98:
+                    self.engine.close_position(
+                        market_id=market_id,
+                        exit_price=current_bid,
+                        action="SELL_EXIT",
+                        reason="bond_profit_lock",
+                    )
+                    self.peak_bids.pop(market_id, None)
+                    continue
+                else:
+                    continue
 
             peak = self.peak_bids.get(market_id, entry_price)
             if current_bid > peak:
