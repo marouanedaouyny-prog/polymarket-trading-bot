@@ -50,6 +50,7 @@ async def main_async() -> None:
     import logging
     file_handler = RotatingFileHandler(str(log_path), maxBytes=5*1024*1024, backupCount=3)
     file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    file_handler.setLevel(logging.INFO)
     logger.addHandler(file_handler)
     logger.setLevel(logging.INFO)
 
@@ -89,11 +90,11 @@ async def main_async() -> None:
                 state = await bot.run_cycle(limit=args.limit)
                 consecutive_errors = 0  # reset backoff on success
             except Exception as e:
+                import traceback
                 consecutive_errors += 1
-                errors_recovered += 1
-                err_msg = f"Cycle {cycle} exception recovered: {e}"
-                logger.error(err_msg)
-                print(f"[!] {err_msg}")
+                logger.error(f"Cycle {cycle} exception recovered: {e}")
+                logger.error(traceback.format_exc())
+                print(f"[!] Cycle {cycle} exception recovered: {e}")
                 backoff = min(60, args.interval * (2 ** min(consecutive_errors, 5)))
                 print(f"[!] Backing off for {backoff}s due to transient error...")
                 await asyncio.sleep(backoff)
@@ -101,6 +102,22 @@ async def main_async() -> None:
 
             risk_status = state.get("risk_status", {})
             print(f"Risk Gate Status: {'PASS' if risk_status.get('ok') else 'HALTED'} ({risk_status.get('reason')})")
+
+            ss = state.get("scan_stats", {}) or {}
+            top_skips = dict(sorted(ss.get("skip_reasons", {}).items(), key=lambda kv: -kv[1])[:5])
+            print(
+                f"Scan Stats: markets_fetched={ss.get('markets_fetched', 0)} "
+                f"crypto={ss.get('crypto_markets', 0)} event={ss.get('event_markets', 0)} "
+                f"books_ok={ss.get('books_ok', 0)} binance={ss.get('binance_assets_ok', 0)} "
+                f"TopSkips={top_skips}"
+            )
+            logger.info(
+                f"Cycle {cycle} | Scanned={ss.get('markets_fetched', 0)} "
+                f"(crypto={ss.get('crypto_markets', 0)}, event={ss.get('event_markets', 0)}, "
+                f"books={ss.get('books_ok', 0)}, binance={ss.get('binance_assets_ok', 0)}) "
+                f"| Signals={len(state.get('signals', []))} | Trades={len(state.get('cycle_trades', []))} "
+                f"| Equity=${float(state.get('account', {}).get('equity_usd', 0.0)):.2f} | TopSkips={top_skips}"
+            )
 
             acc = state.get("account", {})
             print(f"Account Summary:")

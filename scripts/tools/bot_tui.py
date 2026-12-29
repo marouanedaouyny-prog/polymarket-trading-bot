@@ -88,6 +88,15 @@ def build_dashboard_renderable(state: Dict[str, Any], cycle: int, interval: int,
         badge,
         (f" {reason}", "red" if not risk_ok else "green"),
     )
+    ss = state.get("scan_stats") or {}
+    scan_parts = [
+        f"m={ss.get('markets_fetched', 0)}",
+        f"c={ss.get('crypto_markets', 0)}",
+        f"e={ss.get('event_markets', 0)}",
+        f"b={ss.get('books_ok', 0)}",
+    ]
+    if ss:
+        header_text.append(Text(f" | Scan: {', '.join(scan_parts)}", "yellow"))
     header = Panel(header_text, padding=(0, 1))
 
     # ---- Account KPI Strip ----
@@ -232,6 +241,7 @@ async def run_tui(args: argparse.Namespace) -> None:
     from src.utils.logger import logger
     file_handler = RotatingFileHandler(str(log_path), maxBytes=5*1024*1024, backupCount=3)
     file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    file_handler.setLevel(logging.INFO)
     logger.addHandler(file_handler)
     logger.setLevel(logging.INFO)
 
@@ -280,6 +290,17 @@ async def run_tui(args: argparse.Namespace) -> None:
 
             cycle += 1
             live.update(build_dashboard_renderable(state, cycle, args.interval, utc_now_iso(), profile=args.profile, elapsed_h=elapsed_h, target_duration_h=args.duration_hours))
+
+            # 1-line heartbeat on every cycle
+            ss = state.get("scan_stats", {}) or {}
+            acc = state.get("account", {}) or {}
+            logger.info(
+                f"Cycle {cycle} | Scanned={ss.get('markets_fetched', 0)} "
+                f"(crypto={ss.get('crypto_markets', 0)}, event={ss.get('event_markets', 0)}, "
+                f"books={ss.get('books_ok', 0)}, binance={ss.get('binance_assets_ok', 0)}) "
+                f"| Signals={len(state.get('signals', []))} | Trades={len(state.get('cycle_trades', []))} "
+                f"| Equity=${float(acc.get('equity_usd', 0.0)):.2f} | TopSkips={ss.get('skip_reasons', {})}"
+            )
 
             if not infinite and duration_sec == 0 and cycle >= args.cycles:
                 break

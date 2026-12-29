@@ -647,6 +647,82 @@ class QuantTradingBot:
                 l2_signals = await self.evaluate_l2_imbalance_signals(session)
                 signals = spot_signals + l2_signals
 
+            # Market scan: fetch active markets, save a snapshot for every
+            # market with a valid CLOB orderbook, collect scan telemetry.
+            scan_stats = {
+                "markets_fetched": 0,
+                "crypto_markets": 0,
+                "event_markets": 0,
+                "books_ok": 0,
+                "binance_assets_ok": 0,
+                "skip_reasons": {},
+            }
+            try:
+                markets = await self.engine._fetch_active_markets(session, limit=limit)
+            except Exception as e:
+                logger.debug(f"Market scan fetch error: {e}")
+                markets = []
+            scan_stats["markets_fetched"] = len(markets)
+            for m in markets:
+                if str(m.get("domain", "")) == "crypto_updown":
+                    scan_stats["crypto_markets"] += 1
+                else:
+                    scan_stats["event_markets"] += 1
+            binance_ok = 0
+            for asset in ("btc", "eth", "sol", "xrp"):
+                try:
+                    klines = await self.fetch_binance_klines(session, f"{asset.upper()}USDT")
+                except Exception:
+                    klines = []
+                if klines:
+                    binance_ok += 1
+            scan_stats["binance_assets_ok"] = binance_ok
+
+            sig_by_market: Dict[str, Dict[str, Any]] = {}
+            for s in signals:
+                sig_by_market.setdefault(str(s.get("market_id", "")), s)
+
+            for m in markets:
+                mid = str(m.get("id", ""))
+                tokens = m.get("clobTokenIds") or []
+                if not mid or not tokens:
+                    scan_stats["skip_reasons"]["no_clob_token_ids"] = scan_stats["skip_reasons"].get("no_clob_token_ids", 0) + 1
+                    continue
+                try:
+                    book = await self.fetch_clob_orderbook(session, str(tokens[0]))
+                except Exception:
+                    book = {"bids": [], "asks": []}
+                if not book.get("bids") or not book.get("asks"):
+                    scan_stats["skip_reasons"]["no_valid_orderbook"] = scan_stats["skip_reasons"].get("no_valid_orderbook", 0) + 1
+                    continue
+                best_bid = float(book["bids"][0]["price"])
+                best_ask = float(book["asks"][0]["price"])
+                sig = sig_by_market.get(mid)
+                if sig is not None and sig.get("action") in ("BUY_YES", "BUY_NO"):
+                    ai_fair_prob = sig.get("fair_prob")
+                    ai_action = str(sig["action"])
+                    ai_summary = str(sig.get("reason", sig.get("strategy", "")))
+                else:
+                    ai_fair_prob = None
+                    ai_action = "HOLD"
+                    ai_summary = "no_strategy_signal"
+                try:
+                    self.engine._save_market_snapshot(
+                        market_id=mid,
+                        question=str(m.get("question", mid)),
+                        domain=str(m.get("domain", "")),
+                        best_bid=best_bid,
+                        best_ask=best_ask,
+                        volume=float(m.get("volume24hr") or 0.0),
+                        liquidity=float(m.get("liquidity") or 0.0),
+                        ai_fair_prob=ai_fair_prob,
+                        ai_action=ai_action,
+                        ai_summary=ai_summary,
+                    )
+                    scan_stats["books_ok"] += 1
+                except Exception as e:
+                    logger.debug(f"Snapshot save error for {mid}: {e}")
+
             fetched_books: Dict[str, Dict] = {}
             await self.manage_open_positions_and_trailing_tp(session, fetched_books)
 
@@ -704,4 +780,5 @@ class QuantTradingBot:
         state["risk_status"] = {"ok": risk_ok, "reason": risk_reason}
         state["signals"] = signals
         state["cycle_trades"] = cycle_trades
+        state["scan_stats"] = scan_stats
         return state

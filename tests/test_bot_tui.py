@@ -143,3 +143,31 @@ def test_cycles_one_exits_cleanly_with_mocked_run_cycle(tmp_path, monkeypatch):
         new=AsyncMock(return_value=state),
     ):
         bot_tui.main()  # completing without exception == clean exit (code 0)
+
+
+def test_duration_002_executes_at_least_two_cycles(tmp_path, monkeypatch):
+    """--duration-hours 0.002 (~7.2s) runs >=2 cycles then exits cleanly at deadline."""
+    call_count = {"n": 0}
+    state = _populated_state()
+
+    async def fake_run_cycle(*args, **kwargs):
+        call_count["n"] += 1
+        return state
+
+    argv = [
+        "bot_tui.py",
+        "--db", str(tmp_path / "tui_dur.db"),
+        "--bankroll", "40",
+        "--duration-hours", "0.002",
+        "--interval", "0",
+        "--limit", "8",
+        "--reset",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    mock_cycle = AsyncMock(side_effect=fake_run_cycle)
+    with patch(
+        "src.trading.quant_bot.QuantTradingBot.run_cycle",
+        new=mock_cycle,
+    ):
+        bot_tui.main()  # exiting without exception == clean exit (code 0)
+    assert call_count["n"] >= 2, f"expected >=2 cycles before duration deadline, got {call_count['n']}"
