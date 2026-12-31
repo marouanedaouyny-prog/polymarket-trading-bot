@@ -804,7 +804,7 @@ class LivePaperSimEngine:
             logger.warning(msg)
             self.cycle_errors.append(msg)
 
-        for slug in build_crypto_updown_slugs()[:4]:
+        for slug in build_crypto_updown_slugs():
             try:
                 async with session.get(
                     f"{GAMMA_BASE_URL}/events",
@@ -829,6 +829,35 @@ class LivePaperSimEngine:
             except Exception as e:
                 logger.warning(f"Crypto slug {slug} fetch warning: {e}")
 
+        # Targeted query: active markets closing within next 48 hours
+        now_ts = int(time.time())
+        now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat().replace("+00:00", "")
+        try:
+            async with session.get(
+                f"{GAMMA_BASE_URL}/markets",
+                params={
+                    "active": "true",
+                    "closed": "false",
+                    "order": "volume24hr",
+                    "ascending": "false",
+                    "end_date_min": now_iso,
+                    "end_date_max": datetime.fromtimestamp(now_ts + 86400 * 2, tz=timezone.utc).isoformat().replace("+00:00", ""),
+                    "limit": str(max(limit, 50)),
+                },
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    items = data if isinstance(data, list) else data.get("markets", [])
+                    for m in items:
+                        if isinstance(m, dict):
+                            mid = str(m.get("id", ""))
+                            if mid and mid not in seen_ids:
+                                seen_ids.add(mid)
+                                raw_markets.append(m)
+        except Exception as e:
+            logger.warning(f"48h targeted market fetch error: {e}")
+
         norm: List[Dict[str, Any]] = []
         for m in raw_markets:
             mid = str(m.get("id", ""))
@@ -844,6 +873,10 @@ class LivePaperSimEngine:
                 "volume24hr": float(m.get("volume24hr") or m.get("volumeNum") or m.get("volume") or 0.0),
                 "liquidity": float(m.get("liquidityNum") or m.get("liquidity") or 0.0),
                 "clobTokenIds": tokens,
+                "endDateIso": m.get("endDateIso"),
+                "endDate": m.get("endDate"),
+                "end_date_iso": m.get("endDateIso") or m.get("endDate"),
+                "end_date_raw": str(m.get("endDateIso") or m.get("endDate") or ""),
             })
         return norm
 

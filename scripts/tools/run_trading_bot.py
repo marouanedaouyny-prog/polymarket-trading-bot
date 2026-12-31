@@ -83,8 +83,9 @@ async def main_async() -> None:
                 break
 
             cycle += 1
-            elapsed_h = (now_wall - start_wall) / 3600.0
-            print(f"\n--- Running Cycle {cycle} (Elapsed: {elapsed_h:.2f}h) at {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')} ---")
+            elapsed_s = int(now_wall - start_wall)
+            elapsed_str = f"{elapsed_s // 3600}h {elapsed_s % 3600 // 60:02d}m {elapsed_s % 60:02d}s"
+            print(f"\n--- Running Cycle {cycle} (Elapsed: {elapsed_str}) at {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')} ---")
 
             try:
                 state = await bot.run_cycle(limit=args.limit)
@@ -163,8 +164,8 @@ async def main_async() -> None:
 
     # Final Session Summary
     end_wall = time.time()
-    runtime_sec = end_wall - start_wall
-    runtime_h = runtime_sec / 3600.0
+    runtime_sec = int(end_wall - start_wall)
+    runtime_str = f"{runtime_sec // 3600}h {runtime_sec % 3600 // 60:02d}m {runtime_sec % 60:02d}s"
     final_state = bot.engine.get_dashboard_state()
     f_acc = final_state.get("account", {})
     start_br = f_acc.get("starting_bankroll_usd", args.bankroll)
@@ -177,7 +178,7 @@ async def main_async() -> None:
     print(" V3.0 QUANT TRADING BOT — FINAL SESSION SUMMARY")
     print("=" * 60)
     print(f" Profile:              {args.profile.upper()}")
-    print(f" Total Runtime:        {runtime_h:.2f} hours ({runtime_sec:.1f}s)")
+    print(f" Total Runtime:        {runtime_str}")
     print(f" Cycles Executed:      {cycle}")
     print(f" Errors Recovered:     {errors_recovered}")
     print(f" Starting Bankroll:    ${start_br:.2f}")

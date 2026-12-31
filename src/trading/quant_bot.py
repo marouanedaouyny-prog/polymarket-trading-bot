@@ -123,6 +123,8 @@ class QuantTradingBot:
         """Compute quarter-Kelly fraction stake bounded by [1.0, max_stake_usd] and deployable cash."""
         if edge <= 0 or not 0.01 <= price <= 0.99:
             return 0.0
+        if deployable_cash < 1.0:
+            return 0.0
         b = (1.0 - price) / price
         if b <= 0:
             return 0.0
@@ -183,10 +185,29 @@ class QuantTradingBot:
             logger.debug(f"CLOB orderbook error for {token_id}: {e}")
             return {"bids": [], "asks": []}
 
+    async def _gather_limited(self, coros, limit: int = 8):
+        """Run multiple coroutines with bounded concurrency."""
+        sem = asyncio.Semaphore(limit)
+        async def _run(c):
+            async with sem:
+                return await c
+        return await asyncio.gather(*[_run(c) for c in coros], return_exceptions=True)
+
+    async def _fetch_klines_limited(self, session, symbols, limit=8):
+        """Fetch Binance klines for multiple symbols concurrently."""
+        coros = [self.fetch_binance_klines(session, sym) for sym in symbols]
+        return await self._gather_limited(coros, limit)
+
+    async def _fetch_books_limited(self, session, token_ids, limit=8):
+        """Fetch CLOB orderbooks for multiple token IDs concurrently."""
+        coros = [self.fetch_clob_orderbook(session, tid) for tid in token_ids]
+        return await self._gather_limited(coros, limit)
+
     async def evaluate_spot_bs_signals(
         self,
         session: aiohttp.ClientSession,
         now_ts: int,
+        skip_reasons: Optional[Dict[str, int]] = None,
     ) -> List[Dict[str, Any]]:
         """Alpha Engine 1: Spot-to-Polymarket Black-Scholes for 5m/15m crypto up/down events.
         Enforces strict `high_winrate` profile (`spot_sniper_80`) vs balanced (`spot_bs`)."""
@@ -279,14 +300,28 @@ class QuantTradingBot:
                             spread = round(best_ask - yes_bids[0]["price"], 4) if yes_bids else 0.01
 
                             if self.profile == "high_winrate":
-                                # Strict spot_sniper_80 rules
-                                if not (45 <= seconds_left <= 180):
+                                # Timeframe-aware window guard
+                                if tf == "5m":
+                                    in_window = 35 <= seconds_left <= 260
+                                elif tf == "15m":
+                                    in_window = 40 <= seconds_left <= 600
+                                else:
+                                    in_window = 40 <= seconds_left <= 210
+                                if not in_window:
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:window_guard"] = skip_reasons.get("spot_sniper:window_guard", 0) + 1
                                     continue
-                                if not (0.72 <= best_ask <= 0.92):
+                                if not (0.72 <= best_ask <= 0.935):
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:ask_out_of_range"] = skip_reasons.get("spot_sniper:ask_out_of_range", 0) + 1
                                     continue
                                 if spread > 0.04:
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:spread_too_wide"] = skip_reasons.get("spot_sniper:spread_too_wide", 0) + 1
                                     continue
                                 if fair_yes < 0.85 or abs(z_score) < 1.15:
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:fair_or_z_below_min"] = skip_reasons.get("spot_sniper:fair_or_z_below_min", 0) + 1
                                     continue
 
                                 taker_fee = FeeCalculator.fee(1.0, best_ask, "crypto", is_maker=False) / max(1.0, best_ask)
@@ -306,6 +341,8 @@ class QuantTradingBot:
                                         "category": "crypto",
                                         "reason": f"oracle_mismatch_guard (edge {net_edge*100:.1f}% > 12%)",
                                     })
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:oracle_guard"] = skip_reasons.get("spot_sniper:oracle_guard", 0) + 1
                                     continue
 
                                 if net_edge >= self.min_edge:
@@ -347,13 +384,28 @@ class QuantTradingBot:
                             spread_no = round(best_ask_no - no_bids[0]["price"], 4) if no_bids else 0.01
 
                             if self.profile == "high_winrate":
-                                if not (45 <= seconds_left <= 180):
+                                # Timeframe-aware window guard
+                                if tf == "5m":
+                                    in_window = 35 <= seconds_left <= 260
+                                elif tf == "15m":
+                                    in_window = 40 <= seconds_left <= 600
+                                else:
+                                    in_window = 40 <= seconds_left <= 210
+                                if not in_window:
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:window_guard"] = skip_reasons.get("spot_sniper:window_guard", 0) + 1
                                     continue
-                                if not (0.72 <= best_ask_no <= 0.92):
+                                if not (0.72 <= best_ask_no <= 0.935):
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:ask_out_of_range"] = skip_reasons.get("spot_sniper:ask_out_of_range", 0) + 1
                                     continue
                                 if spread_no > 0.04:
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:spread_too_wide"] = skip_reasons.get("spot_sniper:spread_too_wide", 0) + 1
                                     continue
                                 if fair_no < 0.85 or abs(z_score) < 1.15:
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:fair_or_z_below_min"] = skip_reasons.get("spot_sniper:fair_or_z_below_min", 0) + 1
                                     continue
 
                                 taker_fee_no = FeeCalculator.fee(1.0, best_ask_no, "crypto", is_maker=False) / max(1.0, best_ask_no)
@@ -372,6 +424,8 @@ class QuantTradingBot:
                                         "category": "crypto",
                                         "reason": f"oracle_mismatch_guard (edge {net_edge_no*100:.1f}% > 12%)",
                                     })
+                                    if skip_reasons is not None:
+                                        skip_reasons["spot_sniper:oracle_guard"] = skip_reasons.get("spot_sniper:oracle_guard", 0) + 1
                                     continue
 
                                 if net_edge_no >= self.min_edge:
@@ -529,6 +583,112 @@ class QuantTradingBot:
             return {"action": "PARITY_ARB", "edge": round(1.0 - total_cost, 4), "strategy": "parity_arb"}
         return {"action": "HOLD", "edge": 0.0, "strategy": "parity_arb"}
 
+    @staticmethod
+    def _parse_end_ts(market: Dict[str, Any]) -> Optional[int]:
+        """Parse Gamma endDate / endDateIso into a unix epoch int. None when missing/unparseable."""
+        raw = market.get("endDateIso") or market.get("endDate")
+        if raw is None or raw == "":
+            return None
+        if isinstance(raw, (int, float)):
+            return int(raw) if raw > 0 else None
+        s = str(raw).strip()
+        try:
+            d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            return int(d.timestamp())
+        except (ValueError, TypeError):
+            pass
+        try:
+            return int(float(s))
+        except (ValueError, TypeError):
+            return None
+
+    def evaluate_event_bond_80(
+        self, market: Dict[str, Any], orderbook: Optional[Dict[str, List[Dict[str, float]]]], now_ts: int
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Evaluate event_bond_80 for an event_yesno market.
+
+        Returns (signal, skip_reason). Exactly one is non-None:
+        signal is a dict when an entry meets all guards; skip_reason is a
+        short explicit reason (missing_end_date / end_gt_24h / end_lt_5m /
+        thin_liquid / ask_out_of_range / edge_below_min / edge_above_max).
+        """
+        end_ts = self._parse_end_ts(market)
+        if end_ts is None:
+            return None, "missing_end_date"
+        seconds_left = end_ts - now_ts
+        if seconds_left > 172800:  # 48 hours
+            return None, "end_gt_48h"
+        if seconds_left < 300:
+            return None, "end_lt_5m"
+
+        bids = (orderbook or {}).get("bids", []) if orderbook else []
+        asks = (orderbook or {}).get("asks", []) if orderbook else []
+        if not bids or not asks:
+            return None, "thin_liquid"
+        top5_notional = sum(b["price"] * b["size"] for b in bids[:5]) + sum(a["price"] * a["size"] for a in asks[:5])
+        if top5_notional < 200.0:
+            return None, "thin_liquid"
+        volume24hr = float(market.get("volume24hr") or 0.0)
+        if volume24hr < 15000.0:
+            return None, "thin_liquid"
+        best_bid = float(bids[0]["price"])
+        best_ask = float(asks[0]["price"])
+        spread = round(best_ask - best_bid, 4)
+        if spread > 0.03:
+            return None, "spread_too_wide"
+
+        bid_notional = sum(b["price"] * b["size"] for b in bids[:5])
+        ask_notional = sum(a["price"] * a["size"] for a in asks[:5])
+        total_notional = bid_notional + ask_notional
+        imbalance = (bid_notional - ask_notional) / total_notional if total_notional > 0 else 0.0
+
+        bid_sz = float(bids[0]["size"])
+        ask_sz = float(asks[0]["size"])
+        microprice = (best_bid * ask_sz + best_ask * bid_sz) / max(1e-6, bid_sz + ask_sz)
+        fair_prob = min(0.97, microprice + 0.04 * abs(imbalance))
+
+        no_book = flip_orderbook_for_no({"bids": bids, "asks": asks})
+        no_asks = no_book.get("asks", [])
+        no_ask = float(no_asks[0]["price"]) if no_asks else None
+
+        side = None
+        entry_price = None
+        action = None
+        token_id = market.get("clobTokenIds", [None, None])[0]
+        if 0.82 <= best_ask <= 0.94 and imbalance >= 0.25:
+            side = "YES"
+            action = "BUY_YES"
+            entry_price = best_ask
+        elif no_ask is not None and 0.82 <= no_ask <= 0.94 and imbalance <= -0.25:
+            side = "NO"
+            action = "BUY_NO"
+            entry_price = no_ask
+
+        if action is None:
+            return None, "ask_out_of_range"
+
+        cat = "politics" if str(market.get("domain", "")) != "crypto_updown" else "crypto"
+        taker_fee = FeeCalculator.fee(1.0, entry_price, cat, is_maker=False) / max(1e-6, entry_price)
+        net_edge = fair_prob - entry_price - taker_fee
+        if net_edge < self.min_edge or net_edge > 0.12:
+            return None, "edge_out_of_range"
+
+        signal = {
+            "market_id": str(market.get("id", "")),
+            "question": str(market.get("question", market.get("id", ""))),
+            "token_id": token_id,
+            "action": action,
+            "fair_prob": fair_prob,
+            "price": entry_price,
+            "edge": net_edge,
+            "strategy": "event_bond_80",
+            "category": cat,
+            "reason": f"event_bond_80 imbalance={imbalance:.2f}",
+        }
+        return signal, None
+
     async def manage_open_positions_and_trailing_tp(
         self, session: aiohttp.ClientSession, fetched_books: Optional[Dict[str, Dict]] = None
     ) -> None:
@@ -641,14 +801,7 @@ class QuantTradingBot:
             await self.engine._check_open_position_resolutions(session)
             risk_ok, risk_reason = self.check_risk_gates()
 
-            signals = []
-            if risk_ok:
-                spot_signals = await self.evaluate_spot_bs_signals(session, now_ts)
-                l2_signals = await self.evaluate_l2_imbalance_signals(session)
-                signals = spot_signals + l2_signals
-
-            # Market scan: fetch active markets, save a snapshot for every
-            # market with a valid CLOB orderbook, collect scan telemetry.
+            # Initialize scan telemetry
             scan_stats = {
                 "markets_fetched": 0,
                 "crypto_markets": 0,
@@ -657,6 +810,13 @@ class QuantTradingBot:
                 "binance_assets_ok": 0,
                 "skip_reasons": {},
             }
+
+            signals = []
+            if risk_ok:
+                spot_signals = await self.evaluate_spot_bs_signals(session, now_ts, skip_reasons=scan_stats["skip_reasons"])
+                l2_signals = await self.evaluate_l2_imbalance_signals(session)
+                signals = spot_signals + l2_signals
+
             try:
                 markets = await self.engine._fetch_active_markets(session, limit=limit)
             except Exception as e:
@@ -678,6 +838,41 @@ class QuantTradingBot:
                     binance_ok += 1
             scan_stats["binance_assets_ok"] = binance_ok
 
+            # Concurrently fetch CLOB orderbooks for all market first tokens
+            token_ids_raw = []
+            for m in markets:
+                tids = m.get("clobTokenIds") or []
+                if tids:
+                    token_ids_raw.append(str(tids[0]))
+                else:
+                    token_ids_raw.append("")
+            # Remove duplicates while preserving order (fetch unique token ids only)
+            seen = set()
+            unique_token_ids = []
+            for tid in token_ids_raw:
+                if tid and tid not in seen:
+                    seen.add(tid)
+                    unique_token_ids.append(tid)
+
+            books_gathered = await self._fetch_books_limited(session, unique_token_ids, limit=8)
+            # Map gathered book back to market index: create lookup dict
+            book_lookup = {}
+            for i, tid in enumerate(unique_token_ids):
+                if i < len(books_gathered):
+                    book_lookup[tid] = books_gathered[i]
+
+            # Sequential fetch fallbacks for any missing
+            missing_books: Dict[str, Dict[str, List[Dict[str, float]]]] = {}
+            for m in markets:
+                mid = str(m.get("id", ""))
+                tokens = m.get("clobTokenIds") or []
+                if not mid or not tokens:
+                    continue
+                tid = str(tokens[0])
+                if tid not in book_lookup:
+                    missing_books[tid] = await self.fetch_clob_orderbook(session, tid)
+                    book_lookup[tid] = missing_books[tid]
+
             sig_by_market: Dict[str, Dict[str, Any]] = {}
             for s in signals:
                 sig_by_market.setdefault(str(s.get("market_id", "")), s)
@@ -688,15 +883,15 @@ class QuantTradingBot:
                 if not mid or not tokens:
                     scan_stats["skip_reasons"]["no_clob_token_ids"] = scan_stats["skip_reasons"].get("no_clob_token_ids", 0) + 1
                     continue
-                try:
-                    book = await self.fetch_clob_orderbook(session, str(tokens[0]))
-                except Exception:
+                book = book_lookup.get(str(tokens[0]))
+                if book is None or isinstance(book, Exception):
                     book = {"bids": [], "asks": []}
                 if not book.get("bids") or not book.get("asks"):
                     scan_stats["skip_reasons"]["no_valid_orderbook"] = scan_stats["skip_reasons"].get("no_valid_orderbook", 0) + 1
                     continue
                 best_bid = float(book["bids"][0]["price"])
                 best_ask = float(book["asks"][0]["price"])
+
                 sig = sig_by_market.get(mid)
                 if sig is not None and sig.get("action") in ("BUY_YES", "BUY_NO"):
                     ai_fair_prob = sig.get("fair_prob")
@@ -706,11 +901,50 @@ class QuantTradingBot:
                     ai_fair_prob = None
                     ai_action = "HOLD"
                     ai_summary = "no_strategy_signal"
+
+                # Evaluate event_bond_80 for non-crypto event_yesno markets (high_winrate profile)
+                domain = str(m.get("domain", ""))
+                if domain == "event_yesno" and self.profile == "high_winrate":
+                    ev_sig, ev_reason = self.evaluate_event_bond_80(m, book, now_ts)
+                    if ev_reason is not None:
+                        # Exact skip reason recorded in scan_stats["skip_reasons"]
+                        scan_stats["skip_reasons"][ev_reason] = scan_stats["skip_reasons"].get(ev_reason, 0) + 1
+                        ai_summary = ev_reason
+                        ai_fair_prob = None
+                        ai_action = "HOLD"
+                    elif ev_sig is not None:
+                        signals.append(ev_sig)
+                        sig_by_market.setdefault(mid, ev_sig)
+                        ai_fair_prob = ev_sig.get("fair_prob")
+                        ai_action = str(ev_sig.get("action", "HOLD"))
+                        ai_summary = str(ev_sig.get("reason", ev_sig.get("strategy", "")))
+
+                # Parity arb: markets with both YES and NO token ids
+                if len(tokens) >= 2:
+                    no_book = flip_orderbook_for_no(book)
+                    no_asks = no_book.get("asks", [])
+                    if no_asks:
+                        no_ask = float(no_asks[0]["price"])
+                        par = self.check_parity_arb(best_ask, no_ask, 0.005)
+                        if par.get("action") == "PARITY_ARB":
+                            signals.append({
+                                "market_id": mid,
+                                "question": str(m.get("question", mid)),
+                                "token_id": str(tokens[0]),
+                                "action": "PARITY_ARB",
+                                "fair_prob": None,
+                                "price": best_ask,
+                                "edge": par.get("edge", 0.0),
+                                "strategy": "parity_arb",
+                                "category": domain,
+                                "reason": "parity_arb yes_ask+no_ask+fees <= 0.985",
+                            })
+
                 try:
                     self.engine._save_market_snapshot(
                         market_id=mid,
                         question=str(m.get("question", mid)),
-                        domain=str(m.get("domain", "")),
+                        domain=domain,
                         best_bid=best_bid,
                         best_ask=best_ask,
                         volume=float(m.get("volume24hr") or 0.0),
@@ -781,4 +1015,24 @@ class QuantTradingBot:
         state["signals"] = signals
         state["cycle_trades"] = cycle_trades
         state["scan_stats"] = scan_stats
+        # Top 8 evaluated diagnostics for TUI Live Quant Signals panel
+        evaluated = []
+        for s in (signals or [])[:8]:
+            entry = {
+                "strategy": s.get("strategy", ""),
+                "fair_pct": round(float(s.get("fair_prob", 0) or 0) * 100.0, 1),
+                "ask": round(float(s.get("price", 0) or 0), 4),
+                "edge_pct": round(float(s.get("edge", 0) or 0) * 100.0, 1),
+                "action": s.get("action", "HOLD"),
+                "question": str(s.get("question", ""))[:24],
+                "reason": str(s.get("reason", ""))[:22],
+            }
+            evaluated.append(entry)
+        # Fill remaining rows with HOLD diagnostics for empty slots
+        while len(evaluated) < 8:
+            evaluated.append({
+                "strategy": "-", "fair_pct": 0.0, "ask": 0.0, "edge_pct": 0.0,
+                "action": "HOLD", "question": "(no eval)", "reason": "-",
+            })
+        state["evaluated_markets"] = evaluated
         return state

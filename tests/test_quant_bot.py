@@ -39,6 +39,23 @@ def test_quarter_kelly_sizing():
     assert stake_zero == 0.0
 
 
+def test_quarter_kelly_minimum_stake():
+    """$1.00 minimum stake enforced per trade via compute_quarter_kelly_stake."""
+    bot = QuantTradingBot(bankroll_usd=40.0, max_stake_usd=5.0)
+
+    # Very small edge should still yield minimum $1.00 stake
+    stake = bot.compute_quarter_kelly_stake(edge=0.01, price=0.50, deployable_cash=40.0)
+    assert stake >= 1.0, f"Expected stake >= 1.0 but got {stake}"
+
+    # Zero deployable cash yields zero stake
+    stake_zero = bot.compute_quarter_kelly_stake(edge=0.50, price=0.50, deployable_cash=0.0)
+    assert stake_zero == 0.0, f"Expected 0.0 but got {stake_zero}"
+
+    # Edge large enough with small price should honor minimum
+    stake2 = bot.compute_quarter_kelly_stake(edge=0.30, price=0.10, deployable_cash=40.0)
+    assert stake2 >= 1.0, f"Expected stake >= 1.0 but got {stake2}"
+
+
 def test_quant_bot_risk_gates_drawdown():
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = str(Path(tmpdir) / "quant_test.db")
@@ -283,6 +300,73 @@ def test_spot_sniper_80_rules_and_oracle_mismatch_guard(tmp_path):
 
                 signals = await bot.evaluate_spot_bs_signals(mock_session, now_ts=1200)
                 assert any(s["strategy"] == "spot_sniper_80" for s in signals)
+
+    asyncio.run(run())
+
+
+def test_spot_sniper_80_timeframe_aware_window_guard(tmp_path):
+    """Test that 5m markets require 35-260s and 15m markets require 40-600s in window guard.
+
+    The timewindow gates were broadened from a fixed 40-210s to timeframe-aware bounds
+    to prevent blocking legitimate crypto windows while preserving fail-closed behavior.
+    """
+    bot = QuantTradingBot(db_path=str(tmp_path / "sniper.db"), bankroll_usd=40.0, profile="high_winrate")
+
+    async def run():
+        import src.trading.quant_bot
+
+        kline_return = [{"open_time": 1000, "open": 100.0, "close": 105.0}]
+        book_return = {"bids": [{"price": 0.79, "size": 100.0}], "asks": [{"price": 0.80, "size": 100.0}]}
+
+        class _MockResp:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self):
+                return [{"markets": [
+                    {"id": "m_snip", "active": True, "closed": False,
+                     "clobTokenIds": '["yes", "no"]', "question": "BTC up?"}
+                ]}]
+
+        test_cases = [
+            # (slug, now_ts, expect_signal, description)
+            ("btc-updown-5m-1000", 1040, True, "5m seconds_left=260 in [35,260] -> pass"),
+            ("btc-updown-5m-1000", 1270, False, "5m seconds_left=30 (<35) -> reject"),
+            ("btc-updown-5m-1000", 1020, False, "5m seconds_left=280 (>260) -> reject"),
+            ("btc-updown-15m-1000", 1400, True, "15m seconds_left=500 in [40,600] -> pass"),
+            ("btc-updown-15m-1000", 1870, False, "15m seconds_left=30 (<40) -> reject"),
+            ("btc-updown-15m-1000", 1200, False, "15m seconds_left=700 (>600) -> reject"),
+            ("btc-updown-other-1000", 1200, True, "other seconds_left=100 in [40,210] -> pass"),
+            ("btc-updown-other-1000", 1080, False, "other seconds_left=220 (>210) -> reject"),
+        ]
+
+        for slug, now_ts, expect_signal, _desc in test_cases:
+            with (
+                patch.object(QuantTradingBot, "fetch_binance_klines",
+                             new=AsyncMock(return_value=kline_return)),
+                patch.object(QuantTradingBot, "fetch_clob_orderbook",
+                             new=AsyncMock(return_value=book_return)),
+                patch.object(src.trading.quant_bot, "build_crypto_updown_slugs",
+                             return_value=[slug]),
+                patch.object(src.trading.quant_bot, "match_exact_strike", return_value=100.0),
+                patch("src.trading.quant_bot.black_scholes_binary_prob", return_value=0.88),
+            ):
+                mock_session = MagicMock()
+                mock_session.get.return_value = _MockResp()
+
+                signals = await bot.evaluate_spot_bs_signals(mock_session, now_ts=now_ts)
+                sniper_signals = [s for s in signals if s.get("strategy") == "spot_sniper_80"]
+                if expect_signal:
+                    assert len(sniper_signals) > 0, \
+                        f"FAIL: expected sniper signal for {slug} now_ts={now_ts}"
+                else:
+                    assert len(sniper_signals) == 0, \
+                        f"FAIL: expected no sniper signal for {slug} now_ts={now_ts}"
 
     asyncio.run(run())
 

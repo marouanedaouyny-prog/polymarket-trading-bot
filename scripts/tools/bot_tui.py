@@ -175,6 +175,21 @@ def build_dashboard_renderable(state: Dict[str, Any], cycle: int, interval: int,
             _trunc(s.get("question", ""), 24),
             _trunc(s.get("reason", ""), 22),
         )
+    # Render top-8 evaluated markets diagnostics
+    evaluated = state.get("evaluated_markets") or []
+    eval_rows = []
+    for e in evaluated[:8]:
+        fair_pct = e.get("fair_pct", 0.0) or 0.0
+        edge_pct = e.get("edge_pct", 0.0) or 0.0
+        ask = e.get("ask", 0.0) or 0.0
+        eval_rows.append(
+            f" {e['strategy']} Fair={fair_pct:.1f}% Ask={ask:.3f} Edge={edge_pct:.1f}% {e['action']}"
+        )
+    eval_subtitle = f" | Top-Eval: {', '.join(eval_rows)}" if eval_rows else " | Top-Eval: —"
+    # Scan Stats subtitle
+    ss = state.get("scan_stats") or {}
+    scan_subtitle = f" | Scan: m={ss.get('markets_fetched', 0)} c={ss.get('crypto_markets', 0)} e={ss.get('event_markets', 0)} b={ss.get('books_ok', 0)} binance={ss.get('binance_assets_ok', 0)}"
+    sig_table.caption = f"Live Quant Signals{eval_subtitle}{scan_subtitle}"
     if not signals:
         sig_table.add_row(Text("(no live signals)", style="dim"))
     right_panel = Panel(sig_table, title="[b]Live Quant Signals[/b]", border_style="magenta",  padding=(0, 1))
@@ -254,6 +269,10 @@ async def run_tui(args: argparse.Namespace) -> None:
         profile=args.profile,
     )
 
+    # Ensure Cycle 0 header shows PASS (not false HALTED)
+    risk_ok, risk_reason = bot.check_risk_gates()
+    state = {"risk_status": {"ok": risk_ok, "reason": risk_reason}}
+
     from rich.live import Live
 
     start_wall = time.time()
@@ -264,7 +283,9 @@ async def run_tui(args: argparse.Namespace) -> None:
 
     with Live(console=Console(), refresh_per_second=4, screen=True) as live:
         elapsed_h = 0.0
-        live.update(build_dashboard_renderable(bot.engine.get_dashboard_state(), 0, args.interval, utc_now_iso(), profile=args.profile, elapsed_h=elapsed_h, target_duration_h=args.duration_hours))
+        init_dash = bot.engine.get_dashboard_state()
+        init_dash.update(state)
+        live.update(build_dashboard_renderable(init_dash, 0, args.interval, utc_now_iso(), profile=args.profile, elapsed_h=elapsed_h, target_duration_h=args.duration_hours))
         while True:
             now_wall = time.time()
             elapsed_sec = now_wall - start_wall
