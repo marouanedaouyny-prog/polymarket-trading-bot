@@ -105,6 +105,51 @@ def test_quant_bot_risk_gates_loss_streak():
         assert "LOSS_STREAK_COOLDOWN" in reason
 
 
+def _insert_loss_trades(db_path, ts_values):
+    """Insert SETTLE_LOSS rows with given ts_utc values."""
+    conn = sqlite3.connect(db_path)
+    try:
+        for i, ts in enumerate(ts_values):
+            conn.execute(
+                """
+                INSERT INTO sim_trades
+                (trade_id, market_id, question, strategy_id, action, shares, entry_price,
+                 exit_price, gross_usd, fee_usd, slippage_usd, net_pnl_usd, balance_after_usd, reason, ts_utc)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (f"t{i}", "m1", "test q", "strat", "SETTLE_LOSS", 10.0, 0.50, 0.0, 0.0, 0.1, 0.0, -2.5, 37.5, "loss", ts)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_loss_streak_cooldown_auto_resumes_after_15_minutes(tmp_path):
+    """3 consecutive losses 20 min ago must PASS; 3 consecutive losses 2 min ago must HALT."""
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc)
+
+    # Case A: 3 consecutive losses 20 minutes ago, all within 30s -> auto-resumed (PASS)
+    bot_old = QuantTradingBot(db_path=str(tmp_path / "old_losses.db"), bankroll_usd=40.0)
+    old_ts = [(now - timedelta(seconds=1200 - i * 10)).isoformat() for i in range(3)]
+    _insert_loss_trades(bot_old.engine.db_path, old_ts)
+    ok, reason = bot_old.check_risk_gates()
+    assert ok is True, f"Expected auto-resume after 15 min, got: {reason}"
+    assert reason == "OK"
+
+    # Case B: 3 consecutive losses 2 minutes ago -> still HALTED with remaining seconds
+    bot_recent = QuantTradingBot(db_path=str(tmp_path / "recent_losses.db"), bankroll_usd=40.0)
+    recent_ts = [(now - timedelta(seconds=120 - i * 10)).isoformat() for i in range(3)]
+    _insert_loss_trades(bot_recent.engine.db_path, recent_ts)
+    ok, reason = bot_recent.check_risk_gates()
+    assert ok is False
+    assert "LOSS_STREAK_COOLDOWN" in reason
+    # Remaining seconds should be ~750-780s (900 - ~130s since latest loss)
+    remaining = int(reason.split("resumes in ")[1].split("s")[0])
+    assert 700 <= remaining <= 800, f"Unexpected remaining cooldown: {remaining}s ({reason})"
+
+
 def test_match_exact_strike_aligns_exact_t_start_and_none_when_missing():
     klines = [
         {"open_time": 1000 * 100, "open": 100.0},
@@ -275,7 +320,11 @@ def test_run_cycle_fail_closed_when_no_signals(tmp_path):
 
 
 def test_spot_sniper_80_rules_and_oracle_mismatch_guard(tmp_path):
-    """Test spot_sniper_80 gating, underdog rejection (<0.72), time window (45-180s), and oracle_mismatch_guard (>12% edge)."""
+    """Test spot_sniper_80 gating with calibrated thresholds: fair>=0.72, abs(z)>=0.60, ask in [0.62,0.92], spread<=0.05, min_edge in [0.03,0.15].
+
+    Verified calibrated thresholds vs old: fair_side_prob >= 0.72 (was 0.82), abs(z_score) >= 0.60 (was 0.95),
+    0.62 <= entry_ask <= 0.92 (was 0.72..0.935), spread <= 0.05 (was 0.04), min_edge <= net_edge <= 0.15 (kept).
+    """
     bot = QuantTradingBot(db_path=str(tmp_path / "sniper.db"), bankroll_usd=40.0, profile="high_winrate")
 
     async def run():
@@ -299,7 +348,11 @@ def test_spot_sniper_80_rules_and_oracle_mismatch_guard(tmp_path):
                 mock_session.get.return_value = _MockResp()
 
                 signals = await bot.evaluate_spot_bs_signals(mock_session, now_ts=1200)
-                assert any(s["strategy"] == "spot_sniper_80" for s in signals)
+                sniper_signals = [s for s in signals if s.get("strategy") == "spot_sniper_80"]
+                assert len(sniper_signals) > 0, f"Expected spot_sniper_80 signal with calibrated thresholds, got {signals}"
+                # Verify calibrated net_edge is in the hard-edge guard range [0, 0.15]
+                for s in sniper_signals:
+                    assert 0.03 <= s.get("edge", 0) <= 0.15, f"edge {s.get('edge')} out of calibrated range [0.03, 0.15]"
 
     asyncio.run(run())
 

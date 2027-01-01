@@ -99,21 +99,42 @@ class QuantTradingBot:
         if starting > 0 and (starting - equity) / starting >= 0.15:
             return False, f"KILL_SWITCH_DRAWDOWN: Equity {equity:.2f} down {(starting - equity)/starting*100:.1f}% from starting {starting:.2f}"
 
-        # 2. Loss Streak Cooldown (last 3 closed trades consecutive losses within 900s)
+        # 2. Loss Streak Cooldown (last 3 closed trades all losses AND latest loss < 900s ago)
         try:
             conn = sqlite3.connect(self.engine.db_path)
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT net_pnl_usd, ts_utc FROM sim_trades WHERE action IN ('SETTLE_LOSS', 'SELL_EXIT') ORDER BY ts_utc DESC LIMIT 3"
+                "SELECT net_pnl_usd, ts_utc FROM sim_trades WHERE action IN ('SELL_EXIT', 'SETTLE_WIN', 'SETTLE_LOSS') ORDER BY ts_utc DESC LIMIT 3"
             ).fetchall()
             conn.close()
 
             if len(rows) >= 3:
                 all_losses = all(float(r["net_pnl_usd"]) < 0 for r in rows)
                 if all_losses:
-                    t_vals = [datetime.fromisoformat(r["ts_utc"].replace("Z", "+00:00")).timestamp() for r in rows if r["ts_utc"]]
-                    if t_vals and (max(t_vals) - min(t_vals) <= 900):
-                        return False, "LOSS_STREAK_COOLDOWN: 3 consecutive losses within 15 minutes"
+                    t_vals = []
+                    for r in rows:
+                        ts_raw = r["ts_utc"]
+                        if not ts_raw:
+                            continue
+                        try:
+                            ts_val = float(ts_raw)
+                            if ts_val > 1e12:  # milliseconds -> seconds
+                                ts_val = ts_val / 1000.0
+                            t_vals.append(ts_val)
+                        except ValueError:
+                            ts_str = str(ts_raw).strip()
+                            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            t_vals.append(dt.timestamp())
+                    if t_vals:
+                        latest_loss_ts = max(t_vals)  # most recent loss
+                        now_utc = datetime.now(timezone.utc).timestamp()
+                        elapsed = now_utc - latest_loss_ts
+                        if elapsed < 900:
+                            remaining = int(900 - elapsed)
+                            return False, f"LOSS_STREAK_COOLDOWN: 3 consecutive losses (resumes in {remaining}s)"
+                        # elapsed >= 900s since latest loss -> auto-resume (fall through to PASS)
         except Exception as e:
             logger.debug(f"Error checking loss streak: {e}")
 
@@ -311,15 +332,15 @@ class QuantTradingBot:
                                     if skip_reasons is not None:
                                         skip_reasons["spot_sniper:window_guard"] = skip_reasons.get("spot_sniper:window_guard", 0) + 1
                                     continue
-                                if not (0.72 <= best_ask <= 0.935):
+                                if not (0.62 <= best_ask <= 0.92):
                                     if skip_reasons is not None:
                                         skip_reasons["spot_sniper:ask_out_of_range"] = skip_reasons.get("spot_sniper:ask_out_of_range", 0) + 1
                                     continue
-                                if spread > 0.04:
+                                if spread > 0.05:
                                     if skip_reasons is not None:
                                         skip_reasons["spot_sniper:spread_too_wide"] = skip_reasons.get("spot_sniper:spread_too_wide", 0) + 1
                                     continue
-                                if fair_yes < 0.85 or abs(z_score) < 1.15:
+                                if fair_yes < 0.72 or abs(z_score) < 0.60:
                                     if skip_reasons is not None:
                                         skip_reasons["spot_sniper:fair_or_z_below_min"] = skip_reasons.get("spot_sniper:fair_or_z_below_min", 0) + 1
                                     continue
@@ -328,7 +349,7 @@ class QuantTradingBot:
                                 net_edge = fair_yes - best_ask - taker_fee
 
                                 # Hard max-edge guard (anti-mismatch filter)
-                                if net_edge > 0.12:
+                                if net_edge > 0.15:
                                     signals.append({
                                         "market_id": market_id,
                                         "question": question,
@@ -339,7 +360,7 @@ class QuantTradingBot:
                                         "edge": net_edge,
                                         "strategy": "spot_sniper_80",
                                         "category": "crypto",
-                                        "reason": f"oracle_mismatch_guard (edge {net_edge*100:.1f}% > 12%)",
+                                        "reason": f"oracle_mismatch_guard (edge {net_edge*100:.1f}% > 15%)",
                                     })
                                     if skip_reasons is not None:
                                         skip_reasons["spot_sniper:oracle_guard"] = skip_reasons.get("spot_sniper:oracle_guard", 0) + 1
@@ -395,7 +416,7 @@ class QuantTradingBot:
                                     if skip_reasons is not None:
                                         skip_reasons["spot_sniper:window_guard"] = skip_reasons.get("spot_sniper:window_guard", 0) + 1
                                     continue
-                                if not (0.72 <= best_ask_no <= 0.935):
+                                if not (0.62 <= best_ask_no <= 0.92):
                                     if skip_reasons is not None:
                                         skip_reasons["spot_sniper:ask_out_of_range"] = skip_reasons.get("spot_sniper:ask_out_of_range", 0) + 1
                                     continue
@@ -728,7 +749,7 @@ class QuantTradingBot:
             if strat_id == "spot_sniper_80":
                 # Do not stop out on bid noise; exit early only on prob reversal (< 0.62) or profit lock (>= 0.97)
                 fair_prob = float(pos.get("fair_prob", 0.85))
-                if fair_prob < 0.62:
+                if fair_prob < 0.55:
                     self.engine.close_position(
                         market_id=market_id,
                         exit_price=current_bid,
